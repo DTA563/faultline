@@ -1,0 +1,187 @@
+//! Decoupled, transport-agnostic fault decision engine.
+//!
+//! This module intentionally avoids importing `hyper` or `tokio::net` so all
+//! fault logic remains unit-testable in isolation.
+
+use bytes::Bytes;
+
+use crate::config::FaultActionConfig;
+use crate::matcher::CompiledRule;
+use crate::rng::DeterministicRng;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FaultDecision {
+    Pass,
+    Delay {
+        rule_name: String,
+        delay_ms: u64,
+    },
+    ShortCircuit {
+        rule_name: String,
+        status: u16,
+        body: Bytes,
+        headers: Vec<(String, String)>,
+    },
+    TruncateResponse {
+        rule_name: String,
+        keep_percent: u8,
+    },
+    DropConnection {
+        rule_name: String,
+    },
+}
+
+/// Evaluates matched rules in config order using first-triggered-wins semantics.
+///
+/// Each matching rule draws from `rng` in order until one triggers; subsequent
+/// rules are not evaluated once a fault decision is chosen.
+pub fn evaluate_fault(matched_rules: &[&CompiledRule], rng: &DeterministicRng) -> FaultDecision {
+    for rule in matched_rules {
+        if !rng.roll(rule.probability) {
+            continue;
+        }
+
+        return match &rule.action {
+            FaultActionConfig::Latency { min_ms, max_ms } => FaultDecision::Delay {
+                rule_name: rule.name.clone(),
+                delay_ms: rng.gen_range_u64(*min_ms, *max_ms),
+            },
+            FaultActionConfig::HttpError {
+                status,
+                body,
+                headers,
+            } => FaultDecision::ShortCircuit {
+                rule_name: rule.name.clone(),
+                status: *status,
+                body: body
+                    .as_deref()
+                    .map(|b| Bytes::copy_from_slice(b.as_bytes()))
+                    .unwrap_or_default(),
+                headers: headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            },
+            FaultActionConfig::TruncateBody { keep_percent } => FaultDecision::TruncateResponse {
+                rule_name: rule.name.clone(),
+                keep_percent: *keep_percent,
+            },
+            FaultActionConfig::DropConnection => FaultDecision::DropConnection {
+                rule_name: rule.name.clone(),
+            },
+        };
+    }
+
+    FaultDecision::Pass
+}
+
+/// Slices a response payload to `keep_percent` of its raw byte length.
+///
+/// Intentionally operates on bytes rather than UTF-8 char boundaries so tests
+/// can exercise truncated JSON and partial multi-byte frames.
+pub fn truncate_bytes(body: &[u8], keep_percent: u8) -> Bytes {
+    let clamped = usize::from(keep_percent.min(100));
+    let keep_len = (body.len() * clamped) / 100;
+    Bytes::copy_from_slice(&body[..keep_len])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn rule(name: &str, probability: f64, action: FaultActionConfig) -> CompiledRule {
+        CompiledRule::new(name.to_string(), None, "*".to_string(), probability, action).unwrap()
+    }
+
+    #[test]
+    fn empty_rules_always_pass() {
+        let rng = DeterministicRng::new(42);
+        assert_eq!(evaluate_fault(&[], &rng), FaultDecision::Pass);
+    }
+
+    #[test]
+    fn first_triggered_rule_wins_in_config_order() {
+        let first = rule(
+            "always_429",
+            1.0,
+            FaultActionConfig::HttpError {
+                status: 429,
+                body: Some("limit".to_string()),
+                headers: BTreeMap::from([
+                    ("X-Zebra".to_string(), "1".to_string()),
+                    ("Retry-After".to_string(), "2".to_string()),
+                ]),
+            },
+        );
+        let second = rule("never_reached", 1.0, FaultActionConfig::DropConnection);
+        let rng = DeterministicRng::new(1);
+
+        let decision = evaluate_fault(&[&first, &second], &rng);
+        assert_eq!(
+            decision,
+            FaultDecision::ShortCircuit {
+                rule_name: "always_429".to_string(),
+                status: 429,
+                body: Bytes::from_static(b"limit"),
+                headers: vec![
+                    ("Retry-After".to_string(), "2".to_string()),
+                    ("X-Zebra".to_string(), "1".to_string()),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn sequence_replays_identically_with_same_seed() {
+        let r1 = rule(
+            "slow",
+            0.3,
+            FaultActionConfig::Latency {
+                min_ms: 100,
+                max_ms: 500,
+            },
+        );
+        let r2 = rule(
+            "trunc",
+            0.3,
+            FaultActionConfig::TruncateBody { keep_percent: 40 },
+        );
+        let r3 = rule("drop", 0.2, FaultActionConfig::DropConnection);
+
+        let rng_a = DeterministicRng::new(42);
+        let rng_b = DeterministicRng::new(42);
+
+        let seq_a: Vec<FaultDecision> = (0..40)
+            .map(|_| evaluate_fault(&[&r1, &r2, &r3], &rng_a))
+            .collect();
+        let seq_b: Vec<FaultDecision> = (0..40)
+            .map(|_| evaluate_fault(&[&r1, &r2, &r3], &rng_b))
+            .collect();
+
+        assert_eq!(seq_a, seq_b);
+    }
+
+    #[test]
+    fn truncate_bytes_handles_edge_cases() {
+        assert_eq!(truncate_bytes(b"0123456789", 0), Bytes::new());
+        assert_eq!(truncate_bytes(b"0123456789", 40), Bytes::from_static(b"0123"));
+        assert_eq!(
+            truncate_bytes(b"0123456789", 100),
+            Bytes::from_static(b"0123456789")
+        );
+        assert_eq!(
+            truncate_bytes(b"0123456789", 150),
+            Bytes::from_static(b"0123456789")
+        );
+        assert_eq!(truncate_bytes(b"", 40), Bytes::new());
+
+        // Multi-byte UTF-8 ("é" is 2 bytes): 50% cuts mid-character as raw bytes.
+        let utf8 = "é".as_bytes();
+        assert_eq!(utf8.len(), 2);
+        let half = truncate_bytes(utf8, 50);
+        assert_eq!(half.len(), 1);
+        assert!(std::str::from_utf8(&half).is_err());
+    }
+}

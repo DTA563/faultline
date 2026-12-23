@@ -1,11 +1,12 @@
 use std::future::Future;
 use std::net::SocketAddr;
+use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::HOST;
-use http::{HeaderValue, Request, Response, StatusCode, Uri};
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING};
+use http::{HeaderName, HeaderValue, Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Incoming;
@@ -23,6 +24,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::config::ValidatedConfig;
+use crate::faults::{self, FaultDecision};
 use crate::matcher::RuleMatcher;
 use crate::rng::DeterministicRng;
 
@@ -55,9 +57,7 @@ pub struct ProxyHandle {
 struct ProxyState {
     upstream: Uri,
     host_header: HeaderValue,
-    #[allow(dead_code)]
     matcher: Arc<RuleMatcher>,
-    #[allow(dead_code)]
     rng: DeterministicRng,
     client: Client<HttpConnector, ProxyBody>,
 }
@@ -122,10 +122,47 @@ pub fn print_banner(seed: u64, listen: SocketAddr, upstream: &Uri) {
     );
 }
 
-fn log_pass(method: &http::Method, path: &str, status: StatusCode, elapsed_ms: u128) {
+enum LogTag {
+    Pass,
+    Jitter,
+    Fault,
+    Trunc,
+    Drop,
+}
+
+fn log_event(
+    method: &http::Method,
+    path: &str,
+    tag: LogTag,
+    status_text: &str,
+    detail: &str,
+) {
     let ts = format_timestamp();
-    let tag = "[PASS]".if_supports_color(Stream::Stdout, |s| s.green());
-    println!("{ts}  {method:<5} {path:<20} {tag:<9} {status:<11} ({elapsed_ms}ms)");
+    let padded_tag = match tag {
+        LogTag::Pass => format!("{:<9}", "[PASS]"),
+        LogTag::Jitter => format!("{:<9}", "[JITTER]"),
+        LogTag::Fault => format!("{:<9}", "[FAULT]"),
+        LogTag::Trunc => format!("{:<9}", "[TRUNC]"),
+        LogTag::Drop => format!("{:<9}", "[DROP]"),
+    };
+    let colored_tag = match tag {
+        LogTag::Pass => padded_tag
+            .if_supports_color(Stream::Stdout, |s| s.green())
+            .to_string(),
+        LogTag::Jitter => padded_tag
+            .if_supports_color(Stream::Stdout, |s| s.yellow())
+            .to_string(),
+        LogTag::Fault => padded_tag
+            .if_supports_color(Stream::Stdout, |s| s.red())
+            .to_string(),
+        LogTag::Trunc => padded_tag
+            .if_supports_color(Stream::Stdout, |s| s.magenta())
+            .to_string(),
+        LogTag::Drop => padded_tag
+            .if_supports_color(Stream::Stdout, |s| s.bright_red())
+            .to_string(),
+    };
+    println!("{ts}  {method:<5} {path:<20} {colored_tag} {status_text:<19} {detail}");
 }
 
 fn build_client() -> Client<HttpConnector, ProxyBody> {
@@ -222,38 +259,176 @@ pub async fn run_proxy(config: ValidatedConfig) -> Result<(), ProxyError> {
         .map_err(|err| ProxyError::Upstream(format!("proxy task panicked: {err}")))?
 }
 
+fn bad_gateway_response(detail: &str) -> Response<ProxyBody> {
+    let body = full_body(Bytes::from(format!(
+        r#"{{"error":"upstream_error","detail":"{detail}"}}"#
+    )));
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::BAD_GATEWAY;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp
+}
+
+async fn forward_to_upstream(
+    state: &ProxyState,
+    mut req: Request<Incoming>,
+) -> Result<Response<Incoming>, String> {
+    let upstream_uri = build_upstream_uri(&state.upstream, req.uri()).map_err(|e| e.to_string())?;
+    *req.uri_mut() = upstream_uri;
+    req.headers_mut().insert(HOST, state.host_header.clone());
+
+    let outbound_req = req.map(|b| b.boxed());
+    state
+        .client
+        .request(outbound_req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 async fn handle_request(
     state: ProxyState,
-    mut req: Request<Incoming>,
+    req: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, ProxyError> {
     let started = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
-    let upstream_uri = build_upstream_uri(&state.upstream, req.uri())?;
-    *req.uri_mut() = upstream_uri;
-    req.headers_mut().insert(HOST, state.host_header.clone());
+    let matched = state.matcher.matching_rules(&method, &path);
+    let decision = faults::evaluate_fault(&matched, &state.rng);
 
-    let outbound_req = req.map(|b| b.boxed());
-    match state.client.request(outbound_req).await {
-        Ok(resp) => {
-            let status = resp.status();
-            log_pass(&method, &path, status, started.elapsed().as_millis());
-            Ok(resp.map(|b| b.boxed()))
+    match decision {
+        FaultDecision::Pass => match forward_to_upstream(&state, req).await {
+            Ok(resp) => {
+                let status = resp.status();
+                log_event(
+                    &method,
+                    &path,
+                    LogTag::Pass,
+                    &status.to_string(),
+                    &format!("({}ms)", started.elapsed().as_millis()),
+                );
+                Ok(resp.map(|b| b.boxed()))
+            }
+            Err(err) => {
+                let resp = bad_gateway_response(&err);
+                log_event(
+                    &method,
+                    &path,
+                    LogTag::Pass,
+                    &resp.status().to_string(),
+                    &format!("({}ms, upstream error)", started.elapsed().as_millis()),
+                );
+                Ok(resp)
+            }
+        },
+        FaultDecision::Delay {
+            rule_name,
+            delay_ms,
+        } => {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            match forward_to_upstream(&state, req).await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    log_event(
+                        &method,
+                        &path,
+                        LogTag::Jitter,
+                        &status.to_string(),
+                        &format!("(+{delay_ms}ms injected, rule: {rule_name})"),
+                    );
+                    Ok(resp.map(|b| b.boxed()))
+                }
+                Err(err) => {
+                    let resp = bad_gateway_response(&err);
+                    log_event(
+                        &method,
+                        &path,
+                        LogTag::Jitter,
+                        &resp.status().to_string(),
+                        &format!("(+{delay_ms}ms injected, upstream error)"),
+                    );
+                    Ok(resp)
+                }
+            }
         }
-        Err(err) => {
-            let status = StatusCode::BAD_GATEWAY;
-            log_pass(&method, &path, status, started.elapsed().as_millis());
-            let body = full_body(Bytes::from(format!(
-                r#"{{"error":"upstream_error","detail":"{err}"}}"#
-            )));
-            let mut resp = Response::new(body);
-            *resp.status_mut() = status;
-            resp.headers_mut().insert(
-                http::header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
+        FaultDecision::ShortCircuit {
+            rule_name,
+            status,
+            body,
+            headers,
+        } => {
+            let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut resp = Response::new(full_body(body.clone()));
+            *resp.status_mut() = status_code;
+            for (k, v) in headers {
+                if let (Ok(name), Ok(value)) = (HeaderName::from_str(&k), HeaderValue::from_str(&v))
+                {
+                    resp.headers_mut().insert(name, value);
+                }
+            }
+            if !resp.headers().contains_key(CONTENT_LENGTH) {
+                if let Ok(len) = HeaderValue::from_str(&body.len().to_string()) {
+                    resp.headers_mut().insert(CONTENT_LENGTH, len);
+                }
+            }
+            log_event(
+                &method,
+                &path,
+                LogTag::Fault,
+                &status_code.to_string(),
+                &format!("(rule: {rule_name})"),
             );
             Ok(resp)
+        }
+        FaultDecision::TruncateResponse {
+            rule_name,
+            keep_percent,
+        } => match forward_to_upstream(&state, req).await {
+            Ok(resp) => {
+                let (mut parts, body) = resp.into_parts();
+                let collected = body
+                    .collect()
+                    .await
+                    .map_err(|err| ProxyError::Upstream(err.to_string()))?
+                    .to_bytes();
+                let truncated = faults::truncate_bytes(&collected, keep_percent);
+
+                parts.headers.remove(TRANSFER_ENCODING);
+                if let Ok(len) = HeaderValue::from_str(&truncated.len().to_string()) {
+                    parts.headers.insert(CONTENT_LENGTH, len);
+                }
+
+                log_event(
+                    &method,
+                    &path,
+                    LogTag::Trunc,
+                    &parts.status.to_string(),
+                    &format!("(cut at {keep_percent}% of body, rule: {rule_name})"),
+                );
+                Ok(Response::from_parts(parts, full_body(truncated)))
+            }
+            Err(err) => {
+                let resp = bad_gateway_response(&err);
+                log_event(
+                    &method,
+                    &path,
+                    LogTag::Trunc,
+                    &resp.status().to_string(),
+                    &format!("(upstream error, rule: {rule_name})"),
+                );
+                Ok(resp)
+            }
+        },
+        FaultDecision::DropConnection { rule_name } => {
+            log_event(
+                &method,
+                &path,
+                LogTag::Drop,
+                "CONN RESET",
+                &format!("(rule: {rule_name})"),
+            );
+            Err(ProxyError::ConnectionDropped)
         }
     }
 }

@@ -1,12 +1,15 @@
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING};
 use http::{HeaderName, HeaderValue, Request, Response, StatusCode, Uri};
+use http_body::{Body, Frame};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Incoming;
@@ -21,6 +24,7 @@ use thiserror::Error;
 use time::macros::format_description;
 use time::OffsetDateTime;
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
@@ -128,17 +132,21 @@ enum LogTag {
     Jitter,
     Fault,
     Trunc,
+    Throttle,
+    Corrupt,
     Drop,
 }
 
 fn log_event(method: &http::Method, path: &str, tag: LogTag, status_text: &str, detail: &str) {
     let ts = format_timestamp();
     let padded_tag = match tag {
-        LogTag::Pass => format!("{:<9}", "[PASS]"),
-        LogTag::Jitter => format!("{:<9}", "[JITTER]"),
-        LogTag::Fault => format!("{:<9}", "[FAULT]"),
-        LogTag::Trunc => format!("{:<9}", "[TRUNC]"),
-        LogTag::Drop => format!("{:<9}", "[DROP]"),
+        LogTag::Pass => format!("{:<10}", "[PASS]"),
+        LogTag::Jitter => format!("{:<10}", "[JITTER]"),
+        LogTag::Fault => format!("{:<10}", "[FAULT]"),
+        LogTag::Trunc => format!("{:<10}", "[TRUNC]"),
+        LogTag::Throttle => format!("{:<10}", "[THROTTLE]"),
+        LogTag::Corrupt => format!("{:<10}", "[CORRUPT]"),
+        LogTag::Drop => format!("{:<10}", "[DROP]"),
     };
     let colored_tag = match tag {
         LogTag::Pass => padded_tag
@@ -150,14 +158,76 @@ fn log_event(method: &http::Method, path: &str, tag: LogTag, status_text: &str, 
         LogTag::Fault => padded_tag
             .if_supports_color(Stream::Stdout, |s| s.red())
             .to_string(),
-        LogTag::Trunc => padded_tag
+        LogTag::Trunc | LogTag::Corrupt => padded_tag
             .if_supports_color(Stream::Stdout, |s| s.magenta())
+            .to_string(),
+        LogTag::Throttle => padded_tag
+            .if_supports_color(Stream::Stdout, |s| s.cyan())
             .to_string(),
         LogTag::Drop => padded_tag
             .if_supports_color(Stream::Stdout, |s| s.bright_red())
             .to_string(),
     };
     println!("{ts}  {method:<5} {path:<20} {colored_tag} {status_text:<19} {detail}");
+}
+
+struct ChannelBody {
+    rx: mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>,
+}
+
+impl Body for ChannelBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+fn throttle_body(mut body: Incoming, bytes_per_sec: u64) -> ProxyBody {
+    let chunk_size = (bytes_per_sec / 20).clamp(64, 16_384) as usize;
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(4);
+
+    tokio::spawn(async move {
+        let start = Instant::now();
+        let mut total_sent: u64 = 0;
+
+        while let Some(frame_res) = body.frame().await {
+            match frame_res {
+                Ok(frame) => {
+                    if let Ok(data) = frame.into_data() {
+                        let mut offset = 0;
+                        while offset < data.len() {
+                            let end = (offset + chunk_size).min(data.len());
+                            let slice = data.slice(offset..end);
+                            offset = end;
+
+                            total_sent += slice.len() as u64;
+                            let target =
+                                Duration::from_secs_f64(total_sent as f64 / bytes_per_sec as f64);
+                            let elapsed = start.elapsed();
+                            if target > elapsed {
+                                tokio::time::sleep(target - elapsed).await;
+                            }
+
+                            if tx.send(Ok(Frame::data(slice))).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err)).await;
+                    return;
+                }
+            }
+        }
+    });
+
+    ChannelBody { rx }.boxed()
 }
 
 fn build_client() -> Client<HttpsConnector<HttpConnector>, ProxyBody> {
@@ -416,6 +486,77 @@ async fn handle_request(
                     &method,
                     &path,
                     LogTag::Trunc,
+                    &resp.status().to_string(),
+                    &format!("(upstream error, rule: {rule_name})"),
+                );
+                Ok(resp)
+            }
+        },
+        FaultDecision::ThrottleResponse {
+            rule_name,
+            bytes_per_sec,
+        } => match forward_to_upstream(&state, req).await {
+            Ok(resp) => {
+                let (parts, body) = resp.into_parts();
+                log_event(
+                    &method,
+                    &path,
+                    LogTag::Throttle,
+                    &parts.status.to_string(),
+                    &format!("({bytes_per_sec} B/s, rule: {rule_name})"),
+                );
+                Ok(Response::from_parts(
+                    parts,
+                    throttle_body(body, bytes_per_sec),
+                ))
+            }
+            Err(err) => {
+                let resp = bad_gateway_response(&err);
+                log_event(
+                    &method,
+                    &path,
+                    LogTag::Throttle,
+                    &resp.status().to_string(),
+                    &format!("(upstream error, rule: {rule_name})"),
+                );
+                Ok(resp)
+            }
+        },
+        FaultDecision::CorruptResponse {
+            rule_name,
+            mode,
+            count,
+            seed,
+        } => match forward_to_upstream(&state, req).await {
+            Ok(resp) => {
+                let (mut parts, body) = resp.into_parts();
+                let collected = body
+                    .collect()
+                    .await
+                    .map_err(|err| ProxyError::Upstream(err.to_string()))?
+                    .to_bytes();
+                let corrupted = faults::corrupt_payload(&collected, mode, count, seed);
+
+                parts.headers.remove(TRANSFER_ENCODING);
+                if let Ok(len) = HeaderValue::from_str(&corrupted.len().to_string()) {
+                    parts.headers.insert(CONTENT_LENGTH, len);
+                }
+
+                log_event(
+                    &method,
+                    &path,
+                    LogTag::Corrupt,
+                    &parts.status.to_string(),
+                    &format!("(mode: {mode:?}, rule: {rule_name})"),
+                );
+                Ok(Response::from_parts(parts, full_body(corrupted)))
+            }
+            Err(err) => {
+                let resp = bad_gateway_response(&err);
+                log_event(
+                    &method,
+                    &path,
+                    LogTag::Corrupt,
                     &resp.status().to_string(),
                     &format!("(upstream error, rule: {rule_name})"),
                 );

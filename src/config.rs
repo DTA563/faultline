@@ -58,6 +58,10 @@ pub enum ConfigError {
     InvalidHeaderValue { rule: String, name: String },
     #[error("rule '{rule}' has invalid keep_percent {value}; expected 0..=100")]
     InvalidKeepPercent { rule: String, value: u8 },
+    #[error("rule '{rule}' has invalid bytes_per_sec {value}; must be > 0")]
+    InvalidBandwidth { rule: String, value: u64 },
+    #[error("rule '{rule}' has invalid corruption byte count {value}; must be > 0 for flip_bytes")]
+    InvalidCorruptCount { rule: String, value: usize },
     #[error("invalid CLI arguments: {0}")]
     InvalidCli(String),
 }
@@ -93,6 +97,22 @@ pub struct RuleConfig {
     pub action: FaultActionConfig,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorruptMode {
+    BrokenJson,
+    InvalidUtf8,
+    FlipBytes,
+}
+
+fn default_corrupt_mode() -> CorruptMode {
+    CorruptMode::BrokenJson
+}
+
+fn default_flip_count() -> usize {
+    4
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FaultActionConfig {
@@ -108,6 +128,16 @@ pub enum FaultActionConfig {
     },
     TruncateBody {
         keep_percent: u8,
+    },
+    BandwidthThrottle {
+        bytes_per_sec: u64,
+    },
+    #[serde(alias = "corrupt_json")]
+    CorruptBytes {
+        #[serde(default = "default_corrupt_mode")]
+        mode: CorruptMode,
+        #[serde(default = "default_flip_count")]
+        count: usize,
     },
     DropConnection,
 }
@@ -271,6 +301,22 @@ fn validate_rule(index: usize, rule: RuleConfig) -> Result<CompiledRule, ConfigE
                 return Err(ConfigError::InvalidKeepPercent {
                     rule: name,
                     value: *keep_percent,
+                });
+            }
+        }
+        FaultActionConfig::BandwidthThrottle { bytes_per_sec } => {
+            if *bytes_per_sec == 0 {
+                return Err(ConfigError::InvalidBandwidth {
+                    rule: name,
+                    value: *bytes_per_sec,
+                });
+            }
+        }
+        FaultActionConfig::CorruptBytes { mode, count } => {
+            if *mode == CorruptMode::FlipBytes && *count == 0 {
+                return Err(ConfigError::InvalidCorruptCount {
+                    rule: name,
+                    value: *count,
                 });
             }
         }
@@ -456,5 +502,57 @@ action = { type = "truncate_body", keep_percent = 101 }
 "#;
         let err = Config::from_str(toml).unwrap().validate().unwrap_err();
         assert!(matches!(err, ConfigError::InvalidKeepPercent { .. }));
+    }
+
+    #[test]
+    fn validates_throttle_and_corrupt_actions() {
+        let zero_bw = r#"
+[proxy]
+listen = "127.0.0.1:8080"
+upstream = "http://127.0.0.1:3000"
+
+[[rules]]
+name = "zero_bw"
+probability = 1.0
+action = { type = "bandwidth_throttle", bytes_per_sec = 0 }
+"#;
+        assert!(matches!(
+            Config::from_str(zero_bw).unwrap().validate().unwrap_err(),
+            ConfigError::InvalidBandwidth { .. }
+        ));
+
+        let zero_flip = r#"
+[proxy]
+listen = "127.0.0.1:8080"
+upstream = "http://127.0.0.1:3000"
+
+[[rules]]
+name = "zero_flip"
+probability = 1.0
+action = { type = "corrupt_bytes", mode = "flip_bytes", count = 0 }
+"#;
+        assert!(matches!(
+            Config::from_str(zero_flip).unwrap().validate().unwrap_err(),
+            ConfigError::InvalidCorruptCount { .. }
+        ));
+
+        let alias = r#"
+[proxy]
+listen = "127.0.0.1:8080"
+upstream = "http://127.0.0.1:3000"
+
+[[rules]]
+name = "alias_json"
+probability = 0.5
+action = { type = "corrupt_json" }
+"#;
+        let cfg = Config::from_str(alias).unwrap().validate().unwrap();
+        assert_eq!(
+            cfg.rules[0].action,
+            FaultActionConfig::CorruptBytes {
+                mode: CorruptMode::BrokenJson,
+                count: 4
+            }
+        );
     }
 }

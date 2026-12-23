@@ -16,7 +16,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-use faultline::config::{FaultActionConfig, ValidatedConfig};
+use faultline::config::{CorruptMode, FaultActionConfig, ValidatedConfig};
 use faultline::matcher::CompiledRule;
 use faultline::proxy;
 
@@ -94,6 +94,15 @@ async fn spawn_mock_upstream() -> MockUpstream {
                                             b"missing resource",
                                         )));
                                         *r.status_mut() = StatusCode::NOT_FOUND;
+                                        r
+                                    }
+                                    "/payload2k" => {
+                                        let payload = vec![b'A'; 2048];
+                                        let mut r = Response::new(Full::new(Bytes::from(payload)));
+                                        r.headers_mut().insert(
+                                            CONTENT_TYPE,
+                                            HeaderValue::from_static("application/octet-stream"),
+                                        );
                                         r
                                     }
                                     "/json100" => {
@@ -437,6 +446,133 @@ async fn drop_connection_aborts_client_request() {
     assert!(err.is_request() || err.is_body());
     assert_eq!(upstream.hits.load(Ordering::SeqCst), 0);
     let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn bandwidth_throttle_limits_transfer_rate() {
+    let upstream = spawn_mock_upstream().await;
+    let (proxy_addr, shutdown) = spawn_proxy(
+        upstream.addr,
+        Some(1),
+        vec![rule(
+            "slow_pipe",
+            None,
+            "/payload2k",
+            1.0,
+            FaultActionConfig::BandwidthThrottle {
+                bytes_per_sec: 8_192,
+            },
+        )],
+    )
+    .await;
+
+    let started = Instant::now();
+    let resp = client()
+        .get(format!("http://{proxy_addr}/payload2k"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.bytes().await.unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(body.len(), 2048);
+    assert!(body.iter().all(|&b| b == b'A'));
+    assert!(
+        elapsed >= Duration::from_millis(180),
+        "expected >= 180ms throttled transfer, got {elapsed:?}"
+    );
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn corrupt_bytes_breaks_json_utf8_and_flips_deterministically() {
+    let upstream = spawn_mock_upstream().await;
+
+    // BrokenJson
+    let (proxy_json, shutdown_json) = spawn_proxy(
+        upstream.addr,
+        Some(1),
+        vec![rule(
+            "bad_json",
+            None,
+            "/json100",
+            1.0,
+            FaultActionConfig::CorruptBytes {
+                mode: CorruptMode::BrokenJson,
+                count: 4,
+            },
+        )],
+    )
+    .await;
+    let resp = client()
+        .get(format!("http://{proxy_json}/json100"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.bytes().await.unwrap();
+    assert!(!body.ends_with(b"}"));
+    let _ = shutdown_json.send(());
+
+    // InvalidUtf8
+    let (proxy_utf8, shutdown_utf8) = spawn_proxy(
+        upstream.addr,
+        Some(1),
+        vec![rule(
+            "bad_utf8",
+            None,
+            "/json100",
+            1.0,
+            FaultActionConfig::CorruptBytes {
+                mode: CorruptMode::InvalidUtf8,
+                count: 4,
+            },
+        )],
+    )
+    .await;
+    let resp = client()
+        .get(format!("http://{proxy_utf8}/json100"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.bytes().await.unwrap();
+    assert!(std::str::from_utf8(&body).is_err());
+    let _ = shutdown_utf8.send(());
+
+    // FlipBytes deterministic across two proxies with same seed
+    let flip_once = || async {
+        let (addr, tx) = spawn_proxy(
+            upstream.addr,
+            Some(77),
+            vec![rule(
+                "flip",
+                None,
+                "/json100",
+                1.0,
+                FaultActionConfig::CorruptBytes {
+                    mode: CorruptMode::FlipBytes,
+                    count: 6,
+                },
+            )],
+        )
+        .await;
+        let bytes = client()
+            .get(format!("http://{addr}/json100"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let _ = tx.send(());
+        bytes
+    };
+    let a = flip_once().await;
+    let b = flip_once().await;
+    assert_eq!(a.len(), 100);
+    assert_eq!(a, b);
 }
 
 #[test]

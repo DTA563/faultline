@@ -4,8 +4,10 @@
 //! fault logic remains unit-testable in isolation.
 
 use bytes::Bytes;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 
-use crate::config::FaultActionConfig;
+use crate::config::{CorruptMode, FaultActionConfig};
 use crate::matcher::CompiledRule;
 use crate::rng::DeterministicRng;
 
@@ -25,6 +27,16 @@ pub enum FaultDecision {
     TruncateResponse {
         rule_name: String,
         keep_percent: u8,
+    },
+    ThrottleResponse {
+        rule_name: String,
+        bytes_per_sec: u64,
+    },
+    CorruptResponse {
+        rule_name: String,
+        mode: CorruptMode,
+        count: usize,
+        seed: u64,
     },
     DropConnection {
         rule_name: String,
@@ -66,6 +78,18 @@ pub fn evaluate_fault(matched_rules: &[&CompiledRule], rng: &DeterministicRng) -
                 rule_name: rule.name.clone(),
                 keep_percent: *keep_percent,
             },
+            FaultActionConfig::BandwidthThrottle { bytes_per_sec } => {
+                FaultDecision::ThrottleResponse {
+                    rule_name: rule.name.clone(),
+                    bytes_per_sec: *bytes_per_sec,
+                }
+            }
+            FaultActionConfig::CorruptBytes { mode, count } => FaultDecision::CorruptResponse {
+                rule_name: rule.name.clone(),
+                mode: *mode,
+                count: *count,
+                seed: rng.gen_range_u64(0, u64::MAX),
+            },
             FaultActionConfig::DropConnection => FaultDecision::DropConnection {
                 rule_name: rule.name.clone(),
             },
@@ -83,6 +107,49 @@ pub fn truncate_bytes(body: &[u8], keep_percent: u8) -> Bytes {
     let clamped = usize::from(keep_percent.min(100));
     let keep_len = (body.len() * clamped) / 100;
     Bytes::copy_from_slice(&body[..keep_len])
+}
+
+/// Deterministically corrupts a response payload according to `mode`.
+pub fn corrupt_payload(body: &[u8], mode: CorruptMode, count: usize, seed: u64) -> Bytes {
+    match mode {
+        CorruptMode::BrokenJson => {
+            let trimmed_end = body
+                .iter()
+                .rposition(|b| !b.is_ascii_whitespace())
+                .map(|idx| idx + 1)
+                .unwrap_or(0);
+            if trimmed_end > 0 {
+                let last = body[trimmed_end - 1];
+                if last == b'}' || last == b']' {
+                    let drop = if trimmed_end > 3 { 3 } else { 1 };
+                    return Bytes::copy_from_slice(&body[..trimmed_end - drop]);
+                }
+            }
+            let mut out = body.to_vec();
+            out.extend_from_slice(br#"{"broken":"#);
+            Bytes::from(out)
+        }
+        CorruptMode::InvalidUtf8 => {
+            let mid = body.len() / 2;
+            let mut out = Vec::with_capacity(body.len() + 3);
+            out.extend_from_slice(&body[..mid]);
+            out.extend_from_slice(&[0xFF, 0xFE, 0xFD]);
+            out.extend_from_slice(&body[mid..]);
+            Bytes::from(out)
+        }
+        CorruptMode::FlipBytes => {
+            if body.is_empty() {
+                return Bytes::new();
+            }
+            let mut out = body.to_vec();
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            for _ in 0..count {
+                let idx = rng.gen_range(0..out.len());
+                out[idx] ^= 0xFF;
+            }
+            Bytes::from(out)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -166,7 +233,10 @@ mod tests {
     #[test]
     fn truncate_bytes_handles_edge_cases() {
         assert_eq!(truncate_bytes(b"0123456789", 0), Bytes::new());
-        assert_eq!(truncate_bytes(b"0123456789", 40), Bytes::from_static(b"0123"));
+        assert_eq!(
+            truncate_bytes(b"0123456789", 40),
+            Bytes::from_static(b"0123")
+        );
         assert_eq!(
             truncate_bytes(b"0123456789", 100),
             Bytes::from_static(b"0123456789")
@@ -183,5 +253,30 @@ mod tests {
         let half = truncate_bytes(utf8, 50);
         assert_eq!(half.len(), 1);
         assert!(std::str::from_utf8(&half).is_err());
+    }
+
+    #[test]
+    fn corrupt_payload_modes_are_effective_and_deterministic() {
+        let json = br#"{"ok":true,"count":42}  "#;
+        let broken = corrupt_payload(json, CorruptMode::BrokenJson, 0, 1);
+        assert!(!broken.ends_with(b"}"));
+        assert!(broken.len() < json.len());
+
+        let fallback = corrupt_payload(b"plain text", CorruptMode::BrokenJson, 0, 1);
+        assert!(fallback.ends_with(br#"{"broken":"#));
+
+        let bad_utf8 = corrupt_payload(b"hello world", CorruptMode::InvalidUtf8, 0, 1);
+        assert!(std::str::from_utf8(&bad_utf8).is_err());
+
+        let flip_a = corrupt_payload(b"abcdefghijklmnop", CorruptMode::FlipBytes, 4, 99);
+        let flip_b = corrupt_payload(b"abcdefghijklmnop", CorruptMode::FlipBytes, 4, 99);
+        assert_eq!(flip_a, flip_b);
+        assert_eq!(flip_a.len(), 16);
+        assert_ne!(flip_a.as_ref(), b"abcdefghijklmnop");
+
+        assert_eq!(
+            corrupt_payload(b"", CorruptMode::FlipBytes, 4, 99),
+            Bytes::new()
+        );
     }
 }

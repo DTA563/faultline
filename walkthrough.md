@@ -32,12 +32,18 @@ Faultline also keeps a strict safety promise called **byte-for-byte passthrough*
 
 ## 3. Getting Faultline Ready to Run
 
-You have two simple ways to get the Faultline program onto your computer:
+You have several easy ways to get the Faultline program onto your computer:
 
-1. **Download a ready-to-run copy from GitHub Releases:**
+1. **Install with Homebrew (macOS and Linux):**
+   If you use Homebrew (a popular software installer for Apple and Linux computers), add the Faultline tap (an extra software catalog hosted on GitHub) and install Faultline in two short steps.
+2. **Install with Cargo or Cargo Binstall (Rust users):**
+   Using **Cargo** (Rust's official tool for downloading helper packages, building programs, and running tests), you can install the package named faultline-proxy from **crates.io** (Rust's central public package registry). If you have **Cargo Binstall** (a helper that downloads ready-made programs instead of compiling from scratch), it grabs the prebuilt Faultline program automatically in seconds.
+3. **Run with Docker (GitHub Container Registry):**
+   You can pull the ready-made container image directly from **GHCR** (GitHub Container Registry, GitHub's built-in storage service for ready-to-run Docker containers).
+4. **Download a ready-to-run copy from GitHub Releases:**
    Visit the Releases page of the Faultline repository on GitHub and download the archive built for your computer (Linux, macOS on Apple Silicon or Intel, or Windows). Extract the archive to find the Faultline program, the license, the README guide, and an example rules file. You can also compare your downloaded file against the included **SHA-256** (Secure Hash Algorithm 256-bit, a unique digital fingerprint generated from a file's contents) checksum list to confirm the download was not altered or corrupted.
-2. **Build it yourself from the source files:**
-   If you have Rust (the programming language Faultline is written in) installed, you can use **Cargo** (Rust's official tool for downloading helper packages, building programs, and running tests) to build an optimized release copy right from the project folder. Once built, Faultline is a single small executable file (around 7 megabytes on Windows) with no extra libraries needed.
+5. **Build it yourself from the source files:**
+   If you have Rust (the programming language Faultline is written in) installed, Cargo can build an optimized release copy right from the project folder. Once built, Faultline is a single small executable file with no extra libraries needed.
 
 ---
 
@@ -64,11 +70,14 @@ For realistic testing, you write your rules once in a **TOML** (Tom's Obvious Mi
 
 A rules file contains two parts:
 
-- **The Proxy section:** Stores the listen address, the upstream address, an optional seed, and an optional metrics address.
+- **The Proxy section:** Stores the listen address, the upstream address, an optional seed, an optional metrics address, and an optional live control address (explained in Section 10).
 - **The Rules list:** One or more named rules, each describing:
   - **Name:** A short label you invent (such as "slow_checkout" or "rate_storm") so logs and reports are easy to read.
   - **Optional request method:** Limits the rule to one type of HTTP action, such as **GET** (a request to read or fetch data) or **POST** (a request to send or create new data). If you leave it blank, the rule applies to every method.
-  - **Path pattern:** Which part of the web address the rule watches (for example, "/api/orders" matches that exact path, while a star wildcard matches anything beneath it). Query parameters (extra filter words after a question mark in a web address) are ignored during matching so rules stay predictable.
+  - **Path pattern:** Which part of the web address the rule watches (for example, "/api/orders" matches that exact path, while a star wildcard matches anything beneath it). Query parameters (extra filter words after a question mark in a web address) are ignored during path matching so rules stay predictable.
+  - **Optional header matching:** Limits the rule to requests carrying specific HTTP headers (for example, only traffic marked with a staging environment label).
+  - **Optional query matching:** Limits the rule to requests with specific query parameters after the question mark in the web address (for example, only requests asking for a specific region).
+  - **Optional JSON body matching:** Limits the rule to requests whose **JSON** (JavaScript Object Notation, a common structured data format) content holds a specific value, even deep inside nested sections or lists. Faultline only reads the request body when a matching active rule asks for it, and always passes the exact untouched message onward to the real server.
   - **Probability:** A number from 0.0 (never happens) to 1.0 (always happens). For example, 0.25 means roughly 1 out of every 4 matching requests triggers the rule.
   - **Action:** Which specific type of failure to inject (described in Section 5).
 
@@ -85,7 +94,7 @@ Faultline can recreate six distinct kinds of real-world network and server troub
 
 | Failure Name | Plain-English Meaning | When It Helps Most |
 | :--- | :--- | :--- |
-| **Latency (Delay / Jitter)** | Waits for a chosen number of milliseconds between a minimum and maximum before passing the request to the real server. | Testing loading spinners, timeouts, and slow third-party services. |
+| **Latency (Delay / Jitter)** | Waits for a chosen number of milliseconds before passing the request to the real server, using either an even spread, a bell-curve average, a real-world skewed curve, or rare sudden spikes. | Testing loading spinners, timeouts, and slow third-party services. |
 | **HTTP Error (Short-Circuit Error)** | Replies immediately with a fake error status (like HTTP 429 Too Many Requests or HTTP 503 Service Unavailable), custom message text, and custom headers, without ever contacting the real server. | Testing retry logic, rate-limit backoff timers, and friendly error screens. |
 | **Truncate Body (Cut-Off Response)** | Forwards the request to the real server, receives the reply, then chops off the end so only a chosen percentage of the original data is delivered. Faultline updates the reported message length so your app actually reads the partial reply instead of stalling. | Testing how your app handles half-finished downloads or cut-off data. |
 | **Bandwidth Throttle (Slow Connection)** | Delivers the real server's reply slowly at a capped speed measured in **B/s** (bytes per second, where 1 byte is roughly one letter or character of plain text). | Testing large exports, sluggish mobile networks, and streaming timeouts. |
@@ -98,6 +107,20 @@ When you use the Corrupt Bytes rule (also accepted under the shorter alias Corru
 - **Broken JSON:** Removes the closing bracket or brace (and a few characters before it) so structured data becomes invalid and fails to parse.
 - **Invalid UTF-8:** Inserts invalid byte markers in the middle of the reply so it breaks **UTF-8** (Unicode Transformation Format 8-bit, the standard way computers encode text characters across languages).
 - **Flip Bytes:** Deterministically flips a chosen number of individual bytes inside the reply using the seed, keeping the total length identical while subtly altering the contents.
+
+**Realistic Delay Shapes (Latency Distributions):**
+Instead of picking only from a flat range, Faultline lets you pick four realistic delay shapes:
+
+- **Uniform (Flat Range):** Every pause between the minimum and maximum is equally likely.
+- **Normal (Bell Curve):** Most pauses cluster near a typical average, with fewer unusually fast or unusually slow ones.
+- **Log-Normal (Skewed Real-World Curve):** Most replies stay quick while a small tail stretches much longer, closely matching real internet and database behavior.
+- **P99 Spike (Rare Sudden Stalls):** Nearly every request finishes near a fast baseline, while a chosen tiny percentage (for example, 1 percent, often called the **P99** or 99th percentile tail) hits a dramatic sudden pause.
+
+**Modern Protocols (HTTP/2, gRPC, and WebSockets):**
+Beyond regular web traffic, Faultline also handles modern connection styles cleanly:
+
+- **HTTP/2** (Hypertext Transfer Protocol version 2, a faster, newer version of HTTP that sends multiple messages over one connection) and **gRPC** (Google Remote Procedure Call, a high-speed service-to-service communication style built on top of HTTP/2, including its end-of-message status trailers).
+- **WebSockets** (a two-way live connection that stays open so an app and server can stream instant chat, ticker, or live update messages back and forth). Faultline checks your rules before opening the live tunnel, so you can cleanly test rejected handshakes, sudden connection drops, or slow startup delays.
 
 ---
 
@@ -180,7 +203,19 @@ Your automated test suite can also poll this metrics address briefly after start
 
 ---
 
-## 10. Running Faultline in Automated Testing (CI and Docker)
+## 10. Controlling Faultline Live from Automated Tests (Control HTTP API)
+
+When you turn on the optional Control HTTP API address, Faultline opens a separate local door for automated test scripts (or any HTTP tool) to steer Faultline while it is already running, with no restart needed.
+
+Through this control door, your tests can:
+
+- Check health, the current Faultline version, the active seed number, and live counting statistics.
+- List every loaded rule along with whether it is currently active or paused.
+- Enable, disable, or toggle individual rules (by name or position number) or flip every rule at once.
+- Add a brand-new rule, replace the whole rule list safely (if a rule has a mistake, Faultline refuses it and leaves the existing working rules untouched), or remove a rule.
+- Reset the seed number live so a test suite can replay an identical failure sequence inside the same running session.
+
+## 11. Running Faultline in Automated Testing (CI and Docker)
 
 Faultline is built to drop straight into automated testing pipelines.
 
@@ -192,11 +227,11 @@ Every change pushed to Faultline's own GitHub repository is automatically checke
 
 ---
 
-## 11. Your First 5-Minute Walkthrough (Step by Step)
+## 12. Your First 5-Minute Walkthrough (Step by Step)
 
 Here is a simple way to experience everything Faultline does in about five minutes:
 
-1. **Have a test server ready:** Start any local web server or app on your computer (for example, one listening on localhost port 3000).
+1. **Have a test server ready:** Start any local web server or app on your computer (or launch the built-in Faultline demo API example, which listens on localhost port 3000 and speaks regular HTTP, HTTP/2, and WebSockets).
 2. **Validate the example rules file:** Run Faultline's check option against the included example file to see it confirm the addresses, rule count, and seed number.
 3. **Start Faultline with Watch mode and the Interactive Dashboard:** Launch Faultline in Saved Rules File Mode pointing at the example file, turning on both watch mode and the interactive dashboard. You will see the full-screen terminal layout appear with the four sample rules on the left and an empty live request log on the right.
 4. **Point a test request at Faultline:** Send a few requests to Faultline's listen address (localhost port 8080) instead of your real server's address (localhost port 3000). Watch color-coded entries roll into the right-hand panel while the request and fault counters climb along the top bar.
@@ -207,7 +242,7 @@ Here is a simple way to experience everything Faultline does in about five minut
 
 ---
 
-## 12. Plain-English Glossary of Abbreviations and Short Terms
+## 13. Plain-English Glossary of Abbreviations and Short Terms
 
 | Term | Full Name / Meaning |
 | :--- | :--- |
@@ -247,4 +282,10 @@ Here is a simple way to experience everything Faultline does in about five minut
 | **Upstream** | The real destination server that Faultline forwards requests to. |
 | **URL** | Uniform Resource Locator: a complete web address (such as one starting with http or https). |
 | **UTF-8** | Unicode Transformation Format 8-bit: the standard encoding used to represent text characters in modern software. |
+| **crates.io** | Rust's official public registry where reusable packages and command-line tools are published. |
+| **GHCR** | GitHub Container Registry: GitHub's built-in service for hosting and downloading ready-made Docker container images. |
+| **gRPC** | Google Remote Procedure Call: a fast service-to-service communication system built on top of HTTP/2. |
+| **HTTP/2** | Hypertext Transfer Protocol version 2: a faster, newer version of HTTP supporting multiple streams and trailers on one connection. |
+| **P99** | The 99th percentile: a way to describe the slowest 1 percent of requests in a real system. |
+| **WebSocket** | A long-lived, two-way network connection used for live streaming updates between an app and a server. |
 | **YAML** | YAML Ain't Markup Language: an indented text format used by GitHub Actions for automated workflow files. |

@@ -1,0 +1,191 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 510" width="920" height="510" role="img" aria-label="Animated Faultline v0.4.0 interactive terminal UI demo showing live rules toggling, hot-reload, and color-coded request logs">
+  <defs>
+    <style>
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+      .title { font-size: 12px; fill: #9aa5ce; font-weight: 600; }
+      .hdr { font-size: 12.5px; }
+      .tbl { font-size: 11.5px; }
+      .log { font-size: 11.2px; }
+      .dim { fill: #6b7280; }
+      .white { fill: #e5e7eb; }
+      .cyan { fill: #22d3ee; }
+      .green { fill: #4ade80; }
+      .yellow { fill: #facc15; }
+      .red { fill: #f87171; }
+      .bright-red { fill: #fb7185; }
+      .magenta { fill: #e879f9; }
+      .bold { font-weight: 700; }
+
+      /* Streaming log rows appearing sequentially over a 10s loop */
+      .l1 { opacity: 0; animation: fadeIn 10s infinite; animation-delay: 0.2s; }
+      .l2 { opacity: 0; animation: fadeIn 10s infinite; animation-delay: 1.0s; }
+      .l3 { opacity: 0; animation: fadeIn 10s infinite; animation-delay: 1.8s; }
+      .l4 { opacity: 0; animation: fadeIn 10s infinite; animation-delay: 2.6s; }
+      .l5 { opacity: 0; animation: fadeIn 10s infinite; animation-delay: 3.6s; }
+      .l6 { opacity: 0; animation: fadeIn 10s infinite; animation-delay: 4.6s; }
+      .l7 { opacity: 0; animation: fadeIn 10s infinite; animation-delay: 5.5s; }
+      .l8 { opacity: 0; animation: fadeIn 10s infinite; animation-delay: 6.4s; }
+      .l9 { opacity: 0; animation: fadeIn 10s infinite; animation-delay: 7.3s; }
+      .l10 { opacity: 0; animation: fadeIn 10s infinite; animation-delay: 8.2s; }
+
+      @keyframes fadeIn {
+        0% { opacity: 0; transform: translateY(3px); }
+        4% { opacity: 1; transform: translateY(0); }
+        90% { opacity: 1; }
+        98%, 100% { opacity: 0; }
+      }
+
+      /* Toggle row #2 (rate_storm) ON -> OFF -> ON */
+      .r2-on { animation: showOn 10s infinite; }
+      .r2-off { opacity: 0; animation: showOff 10s infinite; }
+      @keyframes showOn {
+        0%, 34% { opacity: 1; }
+        35%, 69% { opacity: 0; }
+        70%, 100% { opacity: 1; }
+      }
+      @keyframes showOff {
+        0%, 34% { opacity: 0; }
+        35%, 69% { opacity: 1; }
+        70%, 100% { opacity: 0; }
+      }
+
+      /* Status banner cycling */
+      .b1 { animation: ban1 10s infinite; }
+      .b2 { opacity: 0; animation: ban2 10s infinite; }
+      .b3 { opacity: 0; animation: ban3 10s infinite; }
+      @keyframes ban1 {
+        0%, 33% { opacity: 1; }
+        34%, 100% { opacity: 0; }
+      }
+      @keyframes ban2 {
+        0%, 33% { opacity: 0; }
+        34%, 66% { opacity: 1; }
+        67%, 100% { opacity: 0; }
+      }
+      @keyframes ban3 {
+        0%, 66% { opacity: 0; }
+        67%, 99% { opacity: 1; }
+        100% { opacity: 0; }
+      }
+
+      .cursor { animation: blink 1.1s steps(1) infinite; }
+      @keyframes blink {
+        0%, 49% { opacity: 1; }
+        50%, 100% { opacity: 0; }
+      }
+    </style>
+  </defs>
+
+  <!-- Terminal Window Frame -->
+  <rect x="0" y="0" width="920" height="510" rx="12" fill="#0f111a" stroke="#2d3348" stroke-width="1.5"/>
+  <rect x="0" y="0" width="920" height="36" rx="12" fill="#181b28"/>
+  <rect x="0" y="24" width="920" height="12" fill="#181b28"/>
+  <line x1="0" y1="36" x2="920" y2="36" stroke="#2d3348" stroke-width="1"/>
+
+  <!-- Traffic light dots -->
+  <circle cx="20" cy="18" r="6" fill="#ff5f56"/>
+  <circle cx="40" cy="18" r="6" fill="#ffbd2e"/>
+  <circle cx="60" cy="18" r="6" fill="#27c93f"/>
+  <text x="460" y="22" text-anchor="middle" class="mono title">faultline up --config faultline.toml --watch --tui --seed 42 --control-listen 127.0.0.1:9091</text>
+
+  <!-- TUI Header Box -->
+  <rect x="16" y="48" width="888" height="62" rx="4" fill="#111420" stroke="#3b4261" stroke-width="1.2"/>
+  <rect x="28" y="40" width="82" height="16" fill="#111420"/>
+  <text x="34" y="52" class="mono hdr white bold"> Faultline </text>
+
+  <text x="28" y="73" class="mono hdr">
+    <tspan class="cyan bold">Faultline v0.4.0</tspan>
+    <tspan class="dim">  seed:</tspan><tspan class="yellow bold">42</tspan>
+    <tspan class="white">  127.0.0.1:8080 -&gt; http://127.0.0.1:3000  </tspan>
+  </text>
+  <rect x="598" y="59" width="76" height="19" rx="2" fill="#4ade80"/>
+  <text x="605" y="73" class="mono hdr bold" fill="#0f111a">[WATCH]</text>
+
+  <text x="28" y="96" class="mono hdr">
+    <tspan class="dim">metrics: </tspan><tspan class="white">http://127.0.0.1:9090/metrics</tspan>
+    <tspan class="dim">  |  control: </tspan><tspan class="white">http://127.0.0.1:9091</tspan>
+    <tspan class="dim">  |  requests: </tspan><tspan class="white bold">10</tspan>
+    <tspan class="dim">  faults: </tspan><tspan class="red bold">6</tspan>
+    <tspan class="dim"> (60.0%)</tspan>
+  </text>
+
+  <!-- Left Panel: Rules Table -->
+  <rect x="16" y="122" width="388" height="304" rx="4" fill="#111420" stroke="#3b4261" stroke-width="1.2"/>
+  <rect x="28" y="114" width="102" height="16" fill="#111420"/>
+  <text x="34" y="126" class="mono hdr white bold"> Rules (5/5) </text>
+
+  <text x="28" y="148" class="mono tbl cyan bold">On  Rule           Match             Prob   Action</text>
+  <line x1="26" y1="156" x2="394" y2="156" stroke="#252a3f" stroke-width="1"/>
+
+  <!-- Rule 1 -->
+  <text x="28" y="179" class="mono tbl">
+    <tspan class="green">[x]</tspan>
+    <tspan class="white"> slow_checkout  POST /checkout/*  25%    p99 35/2500ms</tspan>
+  </text>
+
+  <!-- Rule 2 (highlighted & toggled) -->
+  <rect x="22" y="191" width="376" height="24" rx="2" fill="#28304a"/>
+  <g class="r2-on">
+    <text x="28" y="207" class="mono tbl bold">
+      <tspan class="green">[x]</tspan>
+      <tspan class="white">&gt;rate_storm     * /api/*          10%    http 429</tspan>
+    </text>
+  </g>
+  <g class="r2-off">
+    <text x="28" y="207" class="mono tbl bold">
+      <tspan class="dim">[ ]</tspan>
+      <tspan class="dim">&gt;rate_storm     * /api/*          10%    http 429</tspan>
+    </text>
+  </g>
+
+  <!-- Rule 3 -->
+  <text x="28" y="235" class="mono tbl">
+    <tspan class="green">[x]</tspan>
+    <tspan class="white"> corrupt_json   GET /api/orders   5%     truncate 40%</tspan>
+  </text>
+
+  <!-- Rule 4 -->
+  <text x="28" y="263" class="mono tbl">
+    <tspan class="green">[x]</tspan>
+    <tspan class="white"> vip_profile    POST /api/pay     100%   normal 180+-40ms</tspan>
+  </text>
+
+  <!-- Rule 5 -->
+  <text x="28" y="291" class="mono tbl">
+    <tspan class="green">[x]</tspan>
+    <tspan class="white"> tcp_reset      * /api/stream     5%     drop conn</tspan>
+  </text>
+
+  <text x="28" y="346" class="mono tbl dim">Match metadata:</text>
+  <text x="28" y="366" class="mono tbl dim">  Headers: X-Env=staging-*</text>
+  <text x="28" y="384" class="mono tbl dim">  Query:   region=eu-*</text>
+  <text x="28" y="402" class="mono tbl dim">  JSON:    user.tier=vip</text>
+
+  <!-- Right Panel: Live Request Log -->
+  <rect x="416" y="122" width="488" height="304" rx="4" fill="#111420" stroke="#3b4261" stroke-width="1.2"/>
+  <rect x="428" y="114" width="186" height="16" fill="#111420"/>
+  <text x="434" y="126" class="mono hdr white bold"> Live Request Log (10/500) </text>
+
+  <g class="l1"><text x="428" y="152" class="mono log"><tspan class="dim">21:14:01.102 </tspan><tspan class="green bold">[PASS]    </tspan><tspan class="cyan">GET  </tspan><tspan class="white">/health          </tspan><tspan class="green">200</tspan><tspan class="dim"> (2ms)</tspan></text></g>
+  <g class="l2"><text x="428" y="177" class="mono log"><tspan class="dim">21:14:01.384 </tspan><tspan class="yellow bold">[JITTER]  </tspan><tspan class="cyan">POST </tspan><tspan class="white">/checkout/pay    </tspan><tspan class="green">200</tspan><tspan class="dim"> (+182ms normal)</tspan></text></g>
+  <g class="l3"><text x="428" y="202" class="mono log"><tspan class="dim">21:14:01.640 </tspan><tspan class="red bold">[FAULT]   </tspan><tspan class="cyan">GET  </tspan><tspan class="white">/api/orders      </tspan><tspan class="red">429</tspan><tspan class="dim"> (rate_storm)</tspan></text></g>
+  <g class="l4"><text x="428" y="227" class="mono log"><tspan class="dim">21:14:02.011 </tspan><tspan class="green bold">[PASS]    </tspan><tspan class="cyan">GET  </tspan><tspan class="white">/ws              </tspan><tspan class="green">101</tspan><tspan class="dim"> (ws upgraded)</tspan></text></g>
+  <g class="l5"><text x="428" y="252" class="mono log"><tspan class="dim">21:14:02.419 </tspan><tspan class="green bold">[PASS]    </tspan><tspan class="cyan">GET  </tspan><tspan class="white">/api/orders      </tspan><tspan class="green">200</tspan><tspan class="dim"> (3ms)</tspan></text></g>
+  <g class="l6"><text x="428" y="277" class="mono log"><tspan class="dim">21:14:02.950 </tspan><tspan class="magenta bold">[TRUNC]   </tspan><tspan class="cyan">GET  </tspan><tspan class="white">/api/orders      </tspan><tspan class="green">200</tspan><tspan class="dim"> (cut 40%)</tspan></text></g>
+  <g class="l7"><text x="428" y="302" class="mono log"><tspan class="dim">21:14:03.225 </tspan><tspan class="cyan bold">[THROTTLE]</tspan><tspan class="cyan">GET  </tspan><tspan class="white">/api/export/csv  </tspan><tspan class="green">200</tspan><tspan class="dim"> (8192 B/s)</tspan></text></g>
+  <g class="l8"><text x="428" y="327" class="mono log"><tspan class="dim">21:14:03.704 </tspan><tspan class="bright-red bold">[DROP]    </tspan><tspan class="cyan">GET  </tspan><tspan class="white">/api/stream      </tspan><tspan class="bright-red">RST</tspan><tspan class="dim"> (tcp_reset)</tspan></text></g>
+  <g class="l9"><text x="428" y="352" class="mono log"><tspan class="dim">21:14:04.112 </tspan><tspan class="green bold">[PASS]    </tspan><tspan class="cyan">POST </tspan><tspan class="white">/grpc.Svc/Echo   </tspan><tspan class="green">200</tspan><tspan class="dim"> (h2 trailers)</tspan></text></g>
+  <g class="l10"><text x="428" y="377" class="mono log"><tspan class="dim">21:14:04.588 </tspan><tspan class="yellow bold">[JITTER]  </tspan><tspan class="cyan">POST </tspan><tspan class="white">/checkout/pay    </tspan><tspan class="green">200</tspan><tspan class="dim"> (+2500ms p99)</tspan></text></g>
+
+  <rect x="428" y="395" width="7" height="13" fill="#22d3ee" class="cursor"/>
+
+  <!-- Footer Box -->
+  <rect x="16" y="438" width="888" height="56" rx="4" fill="#111420" stroke="#3b4261" stroke-width="1.2"/>
+  <rect x="28" y="430" width="68" height="16" fill="#111420"/>
+  <text x="34" y="442" class="mono hdr white bold"> Status </text>
+
+  <text x="28" y="462" class="mono tbl dim">Up/Down (j/k): select  |  Space/Enter: toggle rule  |  a: enable all  |  n: disable all  |  q/Ctrl+C: quit</text>
+  <g class="b1"><text x="28" y="482" class="mono tbl cyan">Ready. Watching faultline.toml for live reloads (seed: 42 deterministic replay).</text></g>
+  <g class="b2"><text x="28" y="482" class="mono tbl yellow">Rule #2 (rate_storm) disabled via Space toggle.</text></g>
+  <g class="b3"><text x="28" y="482" class="mono tbl green">Reloaded faultline.toml (5 rules) | Control API active on 127.0.0.1:9091.</text></g>
+</svg>

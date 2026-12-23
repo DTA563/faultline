@@ -2,43 +2,88 @@
 
 A deterministic fault-injection reverse proxy in Rust for testing API failures locally and in CI.
 
+![Faultline v0.4.0 Interactive TUI Demo](assets/demo.svg)
+
 New to Faultline? Read the [Plain-English Walkthrough](walkthrough.md) for a step-by-step guide with no code required.
 
-## Features (v0.3)
+## Features (v0.4)
 
 - **Seed-based determinism:** Uses `ChaCha8Rng` seeded from a `u64` so any failing CI run can be replayed identically with `--seed`.
-- **HTTP and HTTPS upstreams:** Supports plain `http://` and TLS `https://` upstreams via `rustls` (`ring`) and `webpki-roots`.
-- **Byte-for-byte passthrough:** When no rules match (or `probability = 0.0`), status codes, headers, and response bodies stream through untouched.
+- **Multi-protocol proxy:** Supports HTTP/1.1, HTTPS/TLS (`rustls` + `webpki-roots`), cleartext HTTP/2 (`h2c` / gRPC with trailers preserved), and bidirectional WebSocket (`101 Switching Protocols`) tunneling.
+- **Byte-for-byte passthrough:** When no rules match (or `probability = 0.0`), status codes, headers, trailers, and response bodies stream through untouched.
+- **Rich request matching:** Match rules by HTTP method, path glob, case-insensitive request headers (`match_headers`), percent-decoded query parameters (`match_query`), and nested JSON body fields including array indices (`match_json`, capped at 1 MiB).
 - **Fault injectors:**
-  - `latency`: Inject random delay in `[min_ms, max_ms]`.
+  - `latency`: Deterministic delay using `uniform` (`min_ms`/`max_ms`), `normal` (`mean_ms`/`std_dev_ms`), `log_normal` (`median_ms`/`sigma`), or `p99_spike` (`base_ms`/`spike_ms`/`spike_rate`/`jitter_ms`).
   - `http_error`: Short-circuit upstream with a custom HTTP status, body, and headers.
   - `truncate_body`: Slice upstream response bodies to `keep_percent` (rewriting `Content-Length` so clients receive truncated payloads such as broken JSON).
-  - `bandwidth_throttle`: Pace response body streaming to `bytes_per_sec`.
+  - `bandwidth_throttle`: Pace response body streaming to `bytes_per_sec` while preserving HTTP/2 trailers.
   - `corrupt_bytes` (alias `corrupt_json`): Deterministically corrupt payloads with `broken_json`, `invalid_utf8`, or `flip_bytes`.
   - `drop_connection`: Abort the client TCP connection before sending any response bytes.
+- **Live Control HTTP API:** Optional `--control-listen` / `control_listen` JSON API to inspect rules/stats, toggle/add/replace/delete rules dynamically from tests, and reseed the PRNG live.
 - **Prometheus metrics:** Optional `/metrics` HTTP endpoint exposing request outcomes, per-rule fault counts, and injected latency totals.
-- **Live config hot-reload:** Watch `faultline.toml` with `--watch` (supports atomic editor saves and ~100ms debouncing). Invalid TOML or validation errors leave the previous valid rules active.
+- **Live config hot-reload:** Watch `faultline.toml` with `--watch` (atomic editor saves and ~100ms debouncing). Invalid TOML or validation errors leave the previous valid rules active while preserving toggle state by rule name.
 - **Interactive TUI:** Run with `--tui` in config or ad-hoc mode to inspect color-coded live requests and toggle rules on the fly.
-- **Docker image and CI sidecar:** Multi-stage distroless `Dockerfile`, GitHub Actions CI (`.github/workflows/ci.yml`), and a copy-pasteable deterministic sidecar workflow (`examples/ci-sidecar.yml`).
-- **Zero-config CLI or TOML rules:** Run ad-hoc from flags or drive complex rules with `faultline.toml`.
-- **Readable live request log:** Color-coded status tags (`[PASS]`, `[JITTER]`, `[FAULT]`, `[TRUNC]`, `[THROTTLE]`, `[CORRUPT]`, `[DROP]`) with automatic TTY detection.
+- **Docker image and CI sidecar:** Non-root distroless image published to `ghcr.io/dta563/faultline`, GitHub Actions CI, and a copy-pasteable deterministic sidecar workflow (`examples/ci-sidecar.yml`).
 
-## Install / Build
+## Install
+
+### Homebrew (macOS and Linux)
+
+```bash
+brew tap DTA563/tap
+brew install faultline
+```
+
+### Cargo (crates.io)
+
+```bash
+cargo install faultline-proxy
+```
+
+The package name is `faultline-proxy` and the installed binary is `faultline`.
+
+### Cargo Binstall (prebuilt binary)
+
+```bash
+cargo binstall faultline-proxy
+```
+
+### Docker (GitHub Container Registry)
+
+```bash
+docker pull ghcr.io/dta563/faultline:latest
+```
+
+### GitHub Releases or Build from Source
+
+Download prebuilt archives and `SHA256SUMS.txt` for Linux x64, macOS arm64/x64, and Windows x64 from the [Releases page](https://github.com/DTA563/faultline/releases), or build locally:
 
 ```bash
 cargo build --release
-# Optional: install into ~/.cargo/bin
 cargo install --path .
 ```
 
 ## Quickstart
+
+### Try it against the built-in demo API
+
+Faultline ships with a standalone demo upstream (`examples/demo_api.rs`) supporting HTTP/1.1, HTTP/2 (`h2c`), and WebSocket echo on `/ws`:
+
+```bash
+# Terminal 1: start the demo API on 127.0.0.1:3000
+cargo run --example demo_api
+
+# Terminal 2: start Faultline in front of it with watch mode, TUI, metrics, and Control API
+faultline up --config examples/faultline.toml --watch --tui \
+  --metrics-listen 127.0.0.1:9090 --control-listen 127.0.0.1:9091
+```
 
 ### Ad-hoc mode (no config file)
 
 ```bash
 faultline --listen 127.0.0.1:8080 --upstream https://api.stripe.com \
   --latency 200ms..1500ms --error-rate 0.15 --seed 42 \
-  --metrics-listen 127.0.0.1:9090
+  --metrics-listen 127.0.0.1:9090 --control-listen 127.0.0.1:9091
 ```
 
 By default `--error-rate` returns `503 Service Unavailable`. Override it with `--error-status 429`.
@@ -49,14 +94,13 @@ By default `--error-rate` returns `503 Service Unavailable`. Override it with `-
 # Run from a config file
 faultline up --config examples/faultline.toml
 
-# Replay a specific CI seed and expose Prometheus metrics
-faultline up --config examples/faultline.toml --seed 991042 --metrics-listen 127.0.0.1:9090
+# Replay a specific CI seed
+faultline up --config examples/faultline.toml --seed 991042
 
 # Hot-reload rules whenever the config file changes on disk
 faultline up --config examples/faultline.toml --watch
 
 # Run with the interactive TUI (combine with --watch for live edits + toggles)
-faultline up --config examples/faultline.toml --tui
 faultline up --config examples/faultline.toml --watch --tui
 
 # Validate config syntax without starting the proxy
@@ -68,16 +112,32 @@ faultline check examples/faultline.toml
 ```toml
 [proxy]
 listen = "127.0.0.1:8080"
-upstream = "http://127.0.0.1:3000" # or https://...
+upstream = "http://127.0.0.1:3000" # Supports http://, https://, h2c/gRPC, and WebSocket
 seed = 42 # Optional; random if omitted and printed on startup
 metrics_listen = "127.0.0.1:9090" # Optional Prometheus /metrics endpoint
+control_listen = "127.0.0.1:9091" # Optional live JSON Control HTTP API
 
 [[rules]]
 name = "slow_checkout"
 match_method = "POST"
 match_path = "/api/checkout/*"
-probability = 0.25
-action = { type = "latency", min_ms = 500, max_ms = 2500 }
+match_headers = { "X-Env" = "staging-*" }
+match_query = { "region" = "eu-*" }
+match_json = { "user.tier" = "vip" }
+probability = 1.0
+action = { type = "latency", distribution = "p99_spike", base_ms = 35, spike_ms = 2500, spike_rate = 0.05, jitter_ms = 5 }
+
+[[rules]]
+name = "normal_orders"
+match_path = "/api/orders"
+probability = 0.50
+action = { type = "latency", distribution = "normal", mean_ms = 180, std_dev_ms = 40, min_ms = 50, max_ms = 400 }
+
+[[rules]]
+name = "lognorm_export"
+match_path = "/api/export/*"
+probability = 0.50
+action = { type = "latency", distribution = "log_normal", median_ms = 120, sigma = 0.6, min_ms = 20, max_ms = 3000 }
 
 [[rules]]
 name = "rate_storm"
@@ -113,7 +173,26 @@ action = { type = "drop_connection" }
 
 ### Rule Precedence
 
-When multiple rules match a request, Faultline evaluates them **in config order** and executes the **first rule whose RNG roll triggers** (first-triggered wins). Path matching uses `globset` against the request path (excluding query strings).
+When multiple rules match a request, Faultline evaluates them **in config order** and executes the **first rule whose RNG roll triggers** (first-triggered wins). Body buffering for `match_json` only activates when an enabled rule whose method, path, header, and query matchers all pass requires JSON inspection; all other requests stream untouched.
+
+## Live Control HTTP API
+
+When `control_listen` or `--control-listen` is configured, Faultline exposes a JSON control server for integration tests and automation:
+
+| Method & Path | Description |
+| --- | --- |
+| `GET /health` | Returns `status`, `version`, active `seed`, and `rule_count`. |
+| `GET /stats` | Returns active `seed`, `rule_count`, and full JSON metric counters. |
+| `GET /rules` | Lists loaded rules with index, match flags, action summary, and enabled status. |
+| `POST /rules/enable-all` | Enables all loaded rules. |
+| `POST /rules/disable-all` | Disables all loaded rules. |
+| `POST /rules/{id}/enable` | Enables one rule by name or 0-based index. |
+| `POST /rules/{id}/disable` | Disables one rule by name or 0-based index. |
+| `POST /rules/{id}/toggle` | Toggles one rule by name or 0-based index. |
+| `POST /rules` | Validates and appends a new JSON rule (`201 Created`). |
+| `PUT /rules` | Validates and atomically replaces the entire rule set (preserves old rules on `400`). |
+| `DELETE /rules/{id}` | Removes one rule by name or 0-based index. |
+| `POST /seed` | Reseeds the deterministic PRNG live (`{"seed": 42}`). |
 
 ## Prometheus Metrics
 
@@ -138,9 +217,12 @@ Start Faultline with `--tui` (either `faultline up --config ... --tui` or ad-hoc
 
 ## Docker & CI Sidecar
 
-Build the non-root distroless container image (uses `rust:slim-bookworm` to match the `gcr.io/distroless/cc-debian12:nonroot` ABI; no OpenSSL or CMake required):
+Pull the published distroless image from GitHub Container Registry or build locally:
 
 ```bash
+docker pull ghcr.io/dta563/faultline:latest
+
+# Or build locally
 docker build -t faultline:local .
 
 # Validate a mounted config inside the container
@@ -149,27 +231,29 @@ docker run --rm \
   faultline:local check /etc/faultline/faultline.toml
 ```
 
-The image exposes ports `8080` (proxy) and `9090` (optional Prometheus `/metrics`). When running with bridge networking, pass `--listen 0.0.0.0:8080` (and `--metrics-listen 0.0.0.0:9090` if enabled).
+The image exposes ports `8080` (proxy), `9090` (Prometheus `/metrics`), and `9091` (Control HTTP API). When running with bridge networking, pass `--listen 0.0.0.0:8080` (and `--metrics-listen 0.0.0.0:9090` / `--control-listen 0.0.0.0:9091` if enabled).
 
-For GitHub Actions integration tests, see [examples/ci-sidecar.yml](examples/ci-sidecar.yml) for a copy-pasteable deterministic sidecar workflow (`--seed 42` by default, `workflow_dispatch` seed replay, and `GET /metrics` readiness checks). Repository CI lives in [.github/workflows/ci.yml](.github/workflows/ci.yml) (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, `check examples/faultline.toml`, and a Docker build smoke test).
+For GitHub Actions integration tests, see [examples/ci-sidecar.yml](examples/ci-sidecar.yml) for a copy-pasteable deterministic sidecar workflow.
 
 ## Architecture
 
-- `src/config.rs`: Strict TOML deserialization (`deny_unknown_fields`) and validation.
-- `src/cli.rs`: `clap` CLI parser (`up`, `check`, `--watch`, `--tui`, and ad-hoc flags) with duration range parsing.
-- `src/rng.rs`: Thread-safe `Arc<Mutex<ChaCha8Rng>>` wrapper for reproducible sequences.
-- `src/matcher.rs`: Pre-compiled method and glob path matcher.
+- `src/config.rs`: Strict TOML deserialization (`deny_unknown_fields`), latency distributions, matchers, and validation.
+- `src/cli.rs`: `clap` CLI parser (`up`, `check`, `--watch`, `--tui`, `--control-listen`, and ad-hoc flags).
+- `src/rng.rs`: Thread-safe `ChaCha8Rng` wrapper with uniform, normal, log-normal, p99 spike samplers, and live `reseed`.
+- `src/matcher.rs`: Pre-compiled method, path glob, header glob, query param, and JSON dot-path matcher.
 - `src/faults.rs`: Transport-agnostic fault decision engine (zero `hyper`/`tokio::net` imports).
-- `src/reload.rs`: `arc-swap` live rule state, rollback-safe file reloading, `ProxyEvent` bus, and debounced `notify` config watcher.
+- `src/reload.rs`: `arc-swap` live rule state, rollback-safe file reloading, CRUD helpers, `ProxyEvent` bus, and debounced `notify` watcher.
+- `src/control.rs`: Lightweight JSON Control HTTP API server for live toggling, rule updates, stats, and reseeding.
 - `src/tui.rs`: `ratatui` + `crossterm` interactive dashboard, pure key handler, and RAII terminal guard.
-- `src/metrics.rs`: Atomic Prometheus telemetry registry and lightweight `/metrics` server.
-- `src/proxy.rs`: `hyper` v1 + `hyper-rustls` HTTP/HTTPS streaming reverse proxy, `ProxyOptions`, event emission, and live request logger.
+- `src/metrics.rs`: Atomic Prometheus telemetry registry, JSON snapshot, and `/metrics` server.
+- `src/proxy.rs`: `hyper` v1 + `hyper-rustls` dual HTTP/1.1 + HTTP/2 (`h2c`/gRPC) and WebSocket streaming reverse proxy.
 
 ## Roadmap
 
 - **v0.1 (done):** HTTP/1.1 reverse proxy, TOML + CLI overrides, `latency`, `http_error`, `truncate_body`, `drop_connection`, deterministic `--seed`, colored request log.
 - **v0.2 (done):** HTTPS/TLS upstream support (`rustls` + `webpki-roots`), `bandwidth_throttle`, `corrupt_bytes` / `corrupt_json`, Prometheus `/metrics` endpoint.
 - **v0.3 (done):** Interactive TUI for toggling rules live, hot-reload of `faultline.toml` with atomic rollback, Docker image, and CI sidecar workflow.
+- **v0.4 (done):** HTTP/2 (`h2c`/gRPC trailers) and WebSocket proxying, header/query/JSON body matching, normal/log-normal/p99 spike latency distributions, live Control HTTP API, GHCR image, Homebrew tap, `cargo-binstall` metadata, and crates.io packaging (`faultline-proxy`).
 
 ## License
 

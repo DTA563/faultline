@@ -6,4 +6,6 @@ pub mod faults;
 pub mod matcher;
 pub mod metrics;
 pub mod proxy;
+pub mod reload;
 pub mod rng;
+pub mod tui;

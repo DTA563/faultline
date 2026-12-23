@@ -1,17 +1,38 @@
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
+use tokio::sync::{broadcast, mpsc, Notify};
 use tracing_subscriber::EnvFilter;
 
-use faultline::cli::{resolve_cli, Cli, CliAction};
-use faultline::proxy;
+use faultline::cli::{resolve_cli, Cli, CliAction, Command};
+use faultline::config::ValidatedConfig;
+use faultline::proxy::{self, ProxyError, ProxyOptions};
+use faultline::reload::{self, ProxyEvent, RuleSnapshot};
+use faultline::tui::{
+    self, TuiCommand, TuiHeaderInfo, TuiLogEntry, TuiRuleRow, TuiState, TuiUpdate,
+};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
-
     let cli = Cli::parse();
+    let (watch_path, tui_enabled) = match &cli.command {
+        Some(Command::Up {
+            config, watch, tui, ..
+        }) => {
+            let wp = if *watch { Some(config.clone()) } else { None };
+            (wp, *tui)
+        }
+        None => (None, cli.tui),
+        _ => (None, false),
+    };
+
+    if !tui_enabled {
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+
     let action = match resolve_cli(cli) {
         Ok(action) => action,
         Err(err) => {
@@ -36,12 +57,240 @@ async fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        CliAction::Run(config) => match proxy::run_proxy(config).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
+        CliAction::Run(config) => {
+            let result = if tui_enabled {
+                run_with_tui(config, watch_path).await
+            } else {
+                match watch_path {
+                    None => proxy::run_proxy(config).await,
+                    Some(path) => run_with_watcher(config, path).await,
+                }
+            };
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
     }
+}
+
+async fn run_with_watcher(config: ValidatedConfig, watch_path: PathBuf) -> Result<(), ProxyError> {
+    let upstream = config.upstream.clone();
+    let shutdown = Arc::new(Notify::new());
+
+    let proxy_shutdown = shutdown.clone();
+    let handle = proxy::bind_and_serve(config, async move {
+        proxy_shutdown.notified().await;
+    })
+    .await?;
+
+    let watcher_shutdown = shutdown.clone();
+    let watcher_task = match reload::start_config_watcher(
+        watch_path.clone(),
+        handle.live_state.clone(),
+        None,
+        async move {
+            watcher_shutdown.notified().await;
+        },
+    ) {
+        Ok(task) => task,
+        Err(err) => {
+            shutdown.notify_waiters();
+            let _ = handle.task.await;
+            return Err(err);
+        }
+    };
+
+    proxy::print_banner(handle.seed, handle.addr, &upstream, handle.metrics_addr);
+    println!("  Watching {} for live rule reloads", watch_path.display());
+
+    let _ = tokio::signal::ctrl_c().await;
+    shutdown.notify_waiters();
+
+    let proxy_res = handle
+        .task
+        .await
+        .map_err(|err| ProxyError::Upstream(format!("proxy task panicked: {err}")))?;
+    let _ = watcher_task.await;
+    proxy_res
+}
+
+async fn run_with_tui(
+    config: ValidatedConfig,
+    watch_path: Option<PathBuf>,
+) -> Result<(), ProxyError> {
+    let upstream = config.upstream.clone();
+    let shutdown = Arc::new(Notify::new());
+    let (event_tx, mut event_rx) = broadcast::channel::<ProxyEvent>(1024);
+
+    let proxy_shutdown = shutdown.clone();
+    let options = ProxyOptions {
+        event_tx: Some(event_tx.clone()),
+        quiet_logs: true,
+    };
+    let handle = proxy::bind_and_serve_with_options(config, options, async move {
+        proxy_shutdown.notified().await;
+    })
+    .await?;
+
+    let watching = watch_path.is_some();
+    let watcher_task = if let Some(path) = watch_path {
+        let watcher_shutdown = shutdown.clone();
+        match reload::start_config_watcher(
+            path,
+            handle.live_state.clone(),
+            Some(event_tx.clone()),
+            async move {
+                watcher_shutdown.notified().await;
+            },
+        ) {
+            Ok(task) => Some(task),
+            Err(err) => {
+                shutdown.notify_waiters();
+                let _ = handle.task.await;
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    let header = TuiHeaderInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        seed: handle.seed,
+        listen: handle.addr.to_string(),
+        upstream: upstream.to_string(),
+        metrics_url: handle
+            .metrics_addr
+            .map(|addr| format!("http://{addr}/metrics")),
+        watching,
+    };
+    let initial_rules = snapshots_to_tui_rows(handle.live_state.snapshots());
+    let initial_state = TuiState::new(header, initial_rules);
+
+    let (update_tx, update_rx) = mpsc::unbounded_channel::<TuiUpdate>();
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<TuiCommand>();
+
+    let bridge_shutdown = shutdown.clone();
+    let bridge_live_state = handle.live_state.clone();
+    let bridge_update_tx = update_tx.clone();
+    let bridge_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = bridge_shutdown.notified() => break,
+                event = event_rx.recv() => {
+                    match event {
+                        Ok(ProxyEvent::Request {
+                            timestamp,
+                            method,
+                            path,
+                            tag,
+                            status,
+                            detail,
+                        }) => {
+                            let _ = bridge_update_tx.send(TuiUpdate::Log(TuiLogEntry {
+                                timestamp,
+                                method,
+                                path,
+                                tag,
+                                status,
+                                detail,
+                            }));
+                        }
+                        Ok(ProxyEvent::ConfigReloaded { rule_count }) => {
+                            let rows = snapshots_to_tui_rows(bridge_live_state.snapshots());
+                            let _ = bridge_update_tx.send(TuiUpdate::RulesRefreshed(rows));
+                            let _ = bridge_update_tx.send(TuiUpdate::StatusBanner(format!(
+                                "Reloaded config ({rule_count} rules)"
+                            )));
+                        }
+                        Ok(ProxyEvent::ConfigReloadFailed { error }) => {
+                            let _ = bridge_update_tx.send(TuiUpdate::StatusBanner(format!(
+                                "Reload failed: {error}"
+                            )));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            let _ = bridge_update_tx.send(TuiUpdate::StatusBanner(format!(
+                                "Skipped {skipped} log events (high throughput)"
+                            )));
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    let cmd_shutdown = shutdown.clone();
+    let cmd_live_state = handle.live_state.clone();
+    let cmd_update_tx = update_tx;
+    let cmd_task = tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                TuiCommand::ToggleRule(idx) => {
+                    if let Some(enabled) = cmd_live_state.toggle_rule(idx) {
+                        let rows = snapshots_to_tui_rows(cmd_live_state.snapshots());
+                        let _ = cmd_update_tx.send(TuiUpdate::RulesRefreshed(rows));
+                        let state_label = if enabled { "enabled" } else { "disabled" };
+                        let _ = cmd_update_tx.send(TuiUpdate::StatusBanner(format!(
+                            "Rule #{} {state_label}",
+                            idx + 1
+                        )));
+                    }
+                }
+                TuiCommand::EnableAll => {
+                    cmd_live_state.set_all_enabled(true);
+                    let rows = snapshots_to_tui_rows(cmd_live_state.snapshots());
+                    let _ = cmd_update_tx.send(TuiUpdate::RulesRefreshed(rows));
+                    let _ = cmd_update_tx
+                        .send(TuiUpdate::StatusBanner("All rules enabled".to_string()));
+                }
+                TuiCommand::DisableAll => {
+                    cmd_live_state.set_all_enabled(false);
+                    let rows = snapshots_to_tui_rows(cmd_live_state.snapshots());
+                    let _ = cmd_update_tx.send(TuiUpdate::RulesRefreshed(rows));
+                    let _ = cmd_update_tx
+                        .send(TuiUpdate::StatusBanner("All rules disabled".to_string()));
+                }
+                TuiCommand::Quit => {
+                    cmd_shutdown.notify_waiters();
+                    break;
+                }
+            }
+        }
+    });
+
+    drop(event_tx);
+    let tui_res = tui::run_tui_loop(initial_state, update_rx, cmd_tx).await;
+
+    shutdown.notify_waiters();
+    let proxy_res = handle
+        .task
+        .await
+        .map_err(|err| ProxyError::Upstream(format!("proxy task panicked: {err}")))?;
+    if let Some(task) = watcher_task {
+        let _ = task.await;
+    }
+    let _ = bridge_task.await;
+    let _ = cmd_task.await;
+
+    tui_res.map_err(|err| ProxyError::Upstream(format!("TUI error: {err}")))?;
+    proxy_res
+}
+
+fn snapshots_to_tui_rows(snapshots: Vec<RuleSnapshot>) -> Vec<TuiRuleRow> {
+    snapshots
+        .into_iter()
+        .map(|s| TuiRuleRow {
+            name: s.name,
+            method: s.method,
+            path_pattern: s.path_pattern,
+            probability: s.probability,
+            action_summary: s.action_summary,
+            enabled: s.enabled,
+        })
+        .collect()
 }

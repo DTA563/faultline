@@ -24,14 +24,15 @@ use thiserror::Error;
 use time::macros::format_description;
 use time::OffsetDateTime;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{broadcast, mpsc, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::config::ValidatedConfig;
 use crate::faults::{self, FaultDecision};
-use crate::matcher::RuleMatcher;
+use crate::matcher::CompiledRule;
 use crate::metrics::{bind_and_serve_metrics, MetricsRegistry};
+use crate::reload::{LiveRuleState, ProxyEvent};
 use crate::rng::DeterministicRng;
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
@@ -50,6 +51,15 @@ pub enum ProxyError {
     Upstream(String),
     #[error("connection dropped by fault rule")]
     ConnectionDropped,
+    #[error("config watcher error: {0}")]
+    Watcher(String),
+}
+
+/// Optional runtime hooks for the proxy listener.
+#[derive(Debug, Clone, Default)]
+pub struct ProxyOptions {
+    pub event_tx: Option<broadcast::Sender<ProxyEvent>>,
+    pub quiet_logs: bool,
 }
 
 #[derive(Debug)]
@@ -57,6 +67,7 @@ pub struct ProxyHandle {
     pub addr: SocketAddr,
     pub seed: u64,
     pub metrics_addr: Option<SocketAddr>,
+    pub live_state: LiveRuleState,
     pub task: JoinHandle<Result<(), ProxyError>>,
 }
 
@@ -64,9 +75,11 @@ pub struct ProxyHandle {
 struct ProxyState {
     upstream: Uri,
     host_header: HeaderValue,
-    matcher: Arc<RuleMatcher>,
+    live_state: LiveRuleState,
     rng: DeterministicRng,
     metrics: MetricsRegistry,
+    event_tx: Option<broadcast::Sender<ProxyEvent>>,
+    quiet_logs: bool,
     client: Client<HttpsConnector<HttpConnector>, ProxyBody>,
 }
 
@@ -148,17 +161,41 @@ enum LogTag {
     Drop,
 }
 
-fn log_event(method: &http::Method, path: &str, tag: LogTag, status_text: &str, detail: &str) {
+fn log_event(
+    state: &ProxyState,
+    method: &http::Method,
+    path: &str,
+    tag: LogTag,
+    status_text: &str,
+    detail: &str,
+) {
     let ts = format_timestamp();
-    let padded_tag = match tag {
-        LogTag::Pass => format!("{:<10}", "[PASS]"),
-        LogTag::Jitter => format!("{:<10}", "[JITTER]"),
-        LogTag::Fault => format!("{:<10}", "[FAULT]"),
-        LogTag::Trunc => format!("{:<10}", "[TRUNC]"),
-        LogTag::Throttle => format!("{:<10}", "[THROTTLE]"),
-        LogTag::Corrupt => format!("{:<10}", "[CORRUPT]"),
-        LogTag::Drop => format!("{:<10}", "[DROP]"),
+    let raw_tag = match tag {
+        LogTag::Pass => "[PASS]",
+        LogTag::Jitter => "[JITTER]",
+        LogTag::Fault => "[FAULT]",
+        LogTag::Trunc => "[TRUNC]",
+        LogTag::Throttle => "[THROTTLE]",
+        LogTag::Corrupt => "[CORRUPT]",
+        LogTag::Drop => "[DROP]",
     };
+
+    if let Some(tx) = &state.event_tx {
+        let _ = tx.send(ProxyEvent::Request {
+            timestamp: ts.clone(),
+            method: method.as_str().to_string(),
+            path: path.to_string(),
+            tag: raw_tag.to_string(),
+            status: status_text.to_string(),
+            detail: detail.to_string(),
+        });
+    }
+
+    if state.quiet_logs {
+        return;
+    }
+
+    let padded_tag = format!("{raw_tag:<10}");
     let colored_tag = match tag {
         LogTag::Pass => padded_tag
             .if_supports_color(Stream::Stdout, |s| s.green())
@@ -258,6 +295,14 @@ pub async fn bind_and_serve(
     config: ValidatedConfig,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<ProxyHandle, ProxyError> {
+    bind_and_serve_with_options(config, ProxyOptions::default(), shutdown).await
+}
+
+pub async fn bind_and_serve_with_options(
+    config: ValidatedConfig,
+    options: ProxyOptions,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<ProxyHandle, ProxyError> {
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|source| ProxyError::Bind {
@@ -291,12 +336,15 @@ pub async fn bind_and_serve(
         None => (None, None),
     };
 
+    let live_state = LiveRuleState::from_rules(config.rules);
     let state = ProxyState {
         upstream: config.upstream,
         host_header,
-        matcher: Arc::new(RuleMatcher::new(config.rules)),
+        live_state: live_state.clone(),
         rng,
         metrics,
+        event_tx: options.event_tx,
+        quiet_logs: options.quiet_logs,
         client: build_client(),
     };
 
@@ -345,6 +393,7 @@ pub async fn bind_and_serve(
         addr: local_addr,
         seed,
         metrics_addr,
+        live_state,
         task,
     })
 }
@@ -397,8 +446,9 @@ async fn handle_request(
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
-    let matched = state.matcher.matching_rules(&method, &path);
-    let decision = faults::evaluate_fault(&matched, &state.rng);
+    let matched = state.live_state.matching_enabled_rules(&method, &path);
+    let matched_refs: Vec<&CompiledRule> = matched.iter().collect();
+    let decision = faults::evaluate_fault(&matched_refs, &state.rng);
 
     match decision {
         FaultDecision::Pass => {
@@ -407,6 +457,7 @@ async fn handle_request(
                 Ok(resp) => {
                     let status = resp.status();
                     log_event(
+                        &state,
                         &method,
                         &path,
                         LogTag::Pass,
@@ -418,6 +469,7 @@ async fn handle_request(
                 Err(err) => {
                     let resp = bad_gateway_response(&err);
                     log_event(
+                        &state,
                         &method,
                         &path,
                         LogTag::Pass,
@@ -440,6 +492,7 @@ async fn handle_request(
                 Ok(resp) => {
                     let status = resp.status();
                     log_event(
+                        &state,
                         &method,
                         &path,
                         LogTag::Jitter,
@@ -451,6 +504,7 @@ async fn handle_request(
                 Err(err) => {
                     let resp = bad_gateway_response(&err);
                     log_event(
+                        &state,
                         &method,
                         &path,
                         LogTag::Jitter,
@@ -485,6 +539,7 @@ async fn handle_request(
                 }
             }
             log_event(
+                &state,
                 &method,
                 &path,
                 LogTag::Fault,
@@ -516,6 +571,7 @@ async fn handle_request(
                     }
 
                     log_event(
+                        &state,
                         &method,
                         &path,
                         LogTag::Trunc,
@@ -527,6 +583,7 @@ async fn handle_request(
                 Err(err) => {
                     let resp = bad_gateway_response(&err);
                     log_event(
+                        &state,
                         &method,
                         &path,
                         LogTag::Trunc,
@@ -548,6 +605,7 @@ async fn handle_request(
                 Ok(resp) => {
                     let (parts, body) = resp.into_parts();
                     log_event(
+                        &state,
                         &method,
                         &path,
                         LogTag::Throttle,
@@ -562,6 +620,7 @@ async fn handle_request(
                 Err(err) => {
                     let resp = bad_gateway_response(&err);
                     log_event(
+                        &state,
                         &method,
                         &path,
                         LogTag::Throttle,
@@ -597,6 +656,7 @@ async fn handle_request(
                     }
 
                     log_event(
+                        &state,
                         &method,
                         &path,
                         LogTag::Corrupt,
@@ -608,6 +668,7 @@ async fn handle_request(
                 Err(err) => {
                     let resp = bad_gateway_response(&err);
                     log_event(
+                        &state,
                         &method,
                         &path,
                         LogTag::Corrupt,
@@ -623,6 +684,7 @@ async fn handle_request(
                 .metrics
                 .record_fault("drop", &rule_name, "drop_connection", None);
             log_event(
+                &state,
                 &method,
                 &path,
                 LogTag::Drop,

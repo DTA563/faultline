@@ -95,6 +95,10 @@ pub struct Cli {
     /// Optional address to expose Prometheus /metrics endpoint (ad-hoc mode)
     #[arg(long)]
     pub metrics_listen: Option<String>,
+
+    /// Launch interactive terminal UI (ad-hoc mode)
+    #[arg(long, default_value_t = false)]
+    pub tui: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -120,6 +124,14 @@ pub enum Command {
         /// Override Prometheus /metrics listen address
         #[arg(long)]
         metrics_listen: Option<String>,
+
+        /// Watch configuration file for changes and hot-reload rules live
+        #[arg(long, default_value_t = false)]
+        watch: bool,
+
+        /// Launch interactive terminal UI
+        #[arg(long, default_value_t = false)]
+        tui: bool,
     },
     /// Validate a faultline.toml configuration file without starting the proxy
     Check {
@@ -149,6 +161,8 @@ pub fn resolve_cli(cli: Cli) -> Result<CliAction, ConfigError> {
             listen,
             upstream,
             metrics_listen,
+            watch: _,
+            tui: _,
         }) => {
             let mut cfg = Config::load_raw(&path)?;
             if let Some(s) = seed {
@@ -337,5 +351,38 @@ mod tests {
             panic!("expected Check");
         };
         assert_eq!(config.rules.len(), 4);
+    }
+
+    #[test]
+    fn parses_tui_flag_in_up_and_adhoc_modes() {
+        let up = Cli::try_parse_from([
+            "faultline",
+            "up",
+            "--config",
+            "examples/faultline.toml",
+            "--tui",
+            "--watch",
+        ])
+        .unwrap();
+        assert!(matches!(
+            up.command,
+            Some(Command::Up {
+                tui: true,
+                watch: true,
+                ..
+            })
+        ));
+
+        let adhoc = Cli::try_parse_from([
+            "faultline",
+            "--listen",
+            "127.0.0.1:8080",
+            "--upstream",
+            "http://127.0.0.1:3000",
+            "--tui",
+        ])
+        .unwrap();
+        assert!(adhoc.tui);
+        assert!(matches!(resolve_cli(adhoc), Ok(CliAction::Run(_))));
     }
 }

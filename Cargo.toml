@@ -1,13 +1,15 @@
 [package]
 name = "faultline"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "A deterministic fault-injection reverse proxy in Rust for testing API failures locally and in CI."
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+arc-swap = "1"
 bytes = "1"
 clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
 globset = "0.4"
 http = "1"
 http-body = "1"
@@ -15,9 +17,11 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "webpki-roots", "tls12"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio"] }
+notify = "6"
 owo-colors = { version = "4", features = ["supports-colors"] }
 rand = "0.8"
 rand_chacha = "0.3"
+ratatui = "0.29"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"

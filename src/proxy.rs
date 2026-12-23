@@ -7,18 +7,18 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING};
-use http::{HeaderName, HeaderValue, Request, Response, StatusCode, Uri};
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING, UPGRADE};
+use http::{HeaderName, HeaderValue, Request, Response, StatusCode, Uri, Version};
 use http_body::{Body, Frame};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Incoming;
-use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
 use owo_colors::{OwoColorize, Stream};
 use thiserror::Error;
 use time::macros::format_description;
@@ -81,6 +81,7 @@ struct ProxyState {
     event_tx: Option<broadcast::Sender<ProxyEvent>>,
     quiet_logs: bool,
     client: Client<HttpsConnector<HttpConnector>, ProxyBody>,
+    h2_client: Client<HttpConnector, ProxyBody>,
 }
 
 pub fn empty_body() -> ProxyBody {
@@ -246,7 +247,11 @@ fn throttle_body(mut body: Incoming, bytes_per_sec: u64) -> ProxyBody {
         while let Some(frame_res) = body.frame().await {
             match frame_res {
                 Ok(frame) => {
-                    if let Ok(data) = frame.into_data() {
+                    if frame.is_trailers() {
+                        if tx.send(Ok(frame)).await.is_err() {
+                            return;
+                        }
+                    } else if let Ok(data) = frame.into_data() {
                         let mut offset = 0;
                         while offset < data.len() {
                             let end = (offset + chunk_size).min(data.len());
@@ -287,8 +292,40 @@ fn build_client() -> Client<HttpsConnector<HttpConnector>, ProxyBody> {
         .expect("failed to build rustls ring TLS config")
         .https_or_http()
         .enable_http1()
+        .enable_http2()
         .build();
     Client::builder(TokioExecutor::new()).build(connector)
+}
+
+fn build_h2_client() -> Client<HttpConnector, ProxyBody> {
+    let connector = HttpConnector::new();
+    Client::builder(TokioExecutor::new())
+        .http2_only(true)
+        .build(connector)
+}
+
+fn is_websocket_upgrade(req: &Request<ProxyBody>) -> bool {
+    if req.version() != Version::HTTP_11 {
+        return false;
+    }
+    req.headers()
+        .get(UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false)
+}
+
+fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap) {
+    const HOP_BY_HOP: [&str; 5] = [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+    ];
+    for name in HOP_BY_HOP {
+        headers.remove(name);
+    }
 }
 
 pub async fn bind_and_serve(
@@ -346,6 +383,7 @@ pub async fn bind_and_serve_with_options(
         event_tx: options.event_tx,
         quiet_logs: options.quiet_logs,
         client: build_client(),
+        h2_client: build_h2_client(),
     };
 
     let task = tokio::spawn(async move {
@@ -370,10 +408,13 @@ pub async fn bind_and_serve_with_options(
                         let service = service_fn(move |req| {
                             handle_request(conn_state.clone(), req)
                         });
-                        if let Err(err) = http1::Builder::new()
+                        let mut builder = auto::Builder::new(TokioExecutor::new());
+                        builder
+                            .http1()
                             .preserve_header_case(true)
-                            .title_case_headers(true)
-                            .serve_connection(io, service)
+                            .title_case_headers(true);
+                        if let Err(err) = builder
+                            .serve_connection_with_upgrades(io, service)
                             .await
                         {
                             debug!("connection from {peer} closed: {err}");
@@ -430,14 +471,58 @@ async fn forward_to_upstream(
     mut req: Request<ProxyBody>,
 ) -> Result<Response<Incoming>, String> {
     let upstream_uri = build_upstream_uri(&state.upstream, req.uri()).map_err(|e| e.to_string())?;
+    let use_h2c =
+        req.version() == Version::HTTP_2 && state.upstream.scheme_str() == Some("http");
+    let is_h2 = req.version() == Version::HTTP_2;
     *req.uri_mut() = upstream_uri;
-    req.headers_mut().insert(HOST, state.host_header.clone());
 
-    state
-        .client
-        .request(req)
-        .await
-        .map_err(|e| e.to_string())
+    if is_h2 {
+        strip_hop_by_hop_headers(req.headers_mut());
+        req.headers_mut().remove(HOST);
+    } else {
+        req.headers_mut().insert(HOST, state.host_header.clone());
+    }
+
+    if use_h2c {
+        state
+            .h2_client
+            .request(req)
+            .await
+            .map_err(|e| e.to_string())
+    } else {
+        state.client.request(req).await.map_err(|e| e.to_string())
+    }
+}
+
+async fn forward_websocket_upgrade(
+    state: &ProxyState,
+    mut req: Request<ProxyBody>,
+) -> Result<(Response<ProxyBody>, bool), String> {
+    let client_on_upgrade = hyper::upgrade::on(&mut req);
+    let mut resp = forward_to_upstream(state, req).await?;
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let upstream_on_upgrade = hyper::upgrade::on(&mut resp);
+        let (parts, _body) = resp.into_parts();
+        tokio::spawn(async move {
+            match tokio::try_join!(client_on_upgrade, upstream_on_upgrade) {
+                Ok((client_upgraded, upstream_upgraded)) => {
+                    let mut client_io = TokioIo::new(client_upgraded);
+                    let mut upstream_io = TokioIo::new(upstream_upgraded);
+                    if let Err(err) =
+                        tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await
+                    {
+                        debug!("websocket tunnel closed with error: {err}");
+                    }
+                }
+                Err(err) => {
+                    debug!("websocket upgrade failed: {err}");
+                }
+            }
+        });
+        Ok((Response::from_parts(parts, empty_body()), true))
+    } else {
+        Ok((resp.map(|b| b.boxed()), false))
+    }
 }
 
 async fn handle_request(
@@ -493,9 +578,44 @@ async fn handle_request(
     let matched_refs: Vec<&CompiledRule> = matched.iter().collect();
     let decision = faults::evaluate_fault(&matched_refs, &state.rng);
 
+    let ws_upgrade = is_websocket_upgrade(&req);
+
     match decision {
         FaultDecision::Pass => {
             state.metrics.record_pass();
+            if ws_upgrade {
+                match forward_websocket_upgrade(&state, req).await {
+                    Ok((resp, upgraded)) => {
+                        let status = resp.status();
+                        let detail = if upgraded {
+                            format!("({}ms, ws upgraded)", started.elapsed().as_millis())
+                        } else {
+                            format!("({}ms)", started.elapsed().as_millis())
+                        };
+                        log_event(
+                            &state,
+                            &method,
+                            &path,
+                            LogTag::Pass,
+                            &status.to_string(),
+                            &detail,
+                        );
+                        return Ok(resp);
+                    }
+                    Err(err) => {
+                        let resp = bad_gateway_response(&err);
+                        log_event(
+                            &state,
+                            &method,
+                            &path,
+                            LogTag::Pass,
+                            &resp.status().to_string(),
+                            &format!("({}ms, ws upstream error)", started.elapsed().as_millis()),
+                        );
+                        return Ok(resp);
+                    }
+                }
+            }
             match forward_to_upstream(&state, req).await {
                 Ok(resp) => {
                     let status = resp.status();
@@ -531,6 +651,39 @@ async fn handle_request(
                 .metrics
                 .record_fault("jitter", &rule_name, "latency", Some(delay_ms));
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            if ws_upgrade {
+                match forward_websocket_upgrade(&state, req).await {
+                    Ok((resp, upgraded)) => {
+                        let status = resp.status();
+                        let detail = if upgraded {
+                            format!("(+{delay_ms}ms injected, ws upgraded, rule: {rule_name})")
+                        } else {
+                            format!("(+{delay_ms}ms injected, rule: {rule_name})")
+                        };
+                        log_event(
+                            &state,
+                            &method,
+                            &path,
+                            LogTag::Jitter,
+                            &status.to_string(),
+                            &detail,
+                        );
+                        return Ok(resp);
+                    }
+                    Err(err) => {
+                        let resp = bad_gateway_response(&err);
+                        log_event(
+                            &state,
+                            &method,
+                            &path,
+                            LogTag::Jitter,
+                            &resp.status().to_string(),
+                            &format!("(+{delay_ms}ms injected, ws upstream error)"),
+                        );
+                        return Ok(resp);
+                    }
+                }
+            }
             match forward_to_upstream(&state, req).await {
                 Ok(resp) => {
                     let status = resp.status();

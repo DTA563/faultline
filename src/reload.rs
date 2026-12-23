@@ -7,14 +7,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use http::Method;
+use http::{HeaderMap, Method};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::Serialize;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::config::{Config, ConfigError, CorruptMode, FaultActionConfig, LatencyDistribution};
-use crate::matcher::CompiledRule;
+use crate::matcher::{CompiledRule, RequestContext};
 use crate::proxy::ProxyError;
 
 /// Debounce window for coalescing bursts of filesystem save events.
@@ -32,7 +33,7 @@ struct LiveRules {
 }
 
 /// Snapshot of a rule's metadata and enabled status for display/inspection.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RuleSnapshot {
     pub name: String,
     pub method: Option<String>,
@@ -40,6 +41,9 @@ pub struct RuleSnapshot {
     pub probability: f64,
     pub action_summary: String,
     pub enabled: bool,
+    pub has_header_match: bool,
+    pub has_query_match: bool,
+    pub has_json_match: bool,
 }
 
 /// Lock-free, atomically swappable container for active fault-injection rules.
@@ -74,21 +78,124 @@ impl LiveRuleState {
             .collect()
     }
 
+    /// Returns true if any enabled rule whose metadata matches also requires JSON body inspection.
+    pub fn needs_body_inspection(
+        &self,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        headers: &HeaderMap,
+    ) -> bool {
+        let snapshot = self.inner.load();
+        snapshot.entries.iter().any(|entry| {
+            entry.enabled
+                && entry.rule.has_body_match()
+                && entry.rule.matches_metadata(method, path, query, headers)
+        })
+    }
+
+    /// Returns enabled rules matching `ctx`, preserving config order.
+    pub fn matching_enabled_rules_for_context(&self, ctx: &RequestContext<'_>) -> Vec<CompiledRule> {
+        let snapshot = self.inner.load();
+        snapshot
+            .entries
+            .iter()
+            .filter(|entry| entry.enabled && entry.rule.matches_context(ctx))
+            .map(|entry| entry.rule.clone())
+            .collect()
+    }
+
     /// Returns display snapshots of all rules (enabled and disabled) in config order.
     pub fn snapshots(&self) -> Vec<RuleSnapshot> {
         let snapshot = self.inner.load();
         snapshot
             .entries
             .iter()
-            .map(|entry| RuleSnapshot {
-                name: entry.rule.name.clone(),
-                method: entry.rule.method.as_ref().map(|m| m.as_str().to_string()),
-                path_pattern: entry.rule.path_pattern.clone(),
-                probability: entry.rule.probability,
-                action_summary: summarize_action(&entry.rule.action),
-                enabled: entry.enabled,
-            })
+            .map(entry_to_snapshot)
             .collect()
+    }
+
+    /// Returns the number of loaded rules.
+    pub fn rule_count(&self) -> usize {
+        self.inner.load().entries.len()
+    }
+
+    /// Enables or disables the rule identified by name or 0-based numeric index.
+    pub fn set_rule_enabled_by_id(&self, id: &str, enabled: bool) -> Option<RuleSnapshot> {
+        let mut updated = None;
+        self.inner.rcu(|current| {
+            if let Some(idx) = find_rule_index(&current.entries, id) {
+                let mut entries = current.entries.clone();
+                entries[idx].enabled = enabled;
+                updated = Some(entry_to_snapshot(&entries[idx]));
+                Arc::new(LiveRules { entries })
+            } else {
+                updated = None;
+                Arc::clone(current)
+            }
+        });
+        updated
+    }
+
+    /// Toggles the enabled flag of the rule identified by name or 0-based numeric index.
+    pub fn toggle_rule_by_id(&self, id: &str) -> Option<RuleSnapshot> {
+        let mut updated = None;
+        self.inner.rcu(|current| {
+            if let Some(idx) = find_rule_index(&current.entries, id) {
+                let mut entries = current.entries.clone();
+                entries[idx].enabled = !entries[idx].enabled;
+                updated = Some(entry_to_snapshot(&entries[idx]));
+                Arc::new(LiveRules { entries })
+            } else {
+                updated = None;
+                Arc::clone(current)
+            }
+        });
+        updated
+    }
+
+    /// Replaces the entire active rule set atomically, starting all supplied rules enabled.
+    pub fn replace_rules(&self, rules: Vec<CompiledRule>) {
+        let entries = rules
+            .into_iter()
+            .map(|rule| LiveRuleEntry {
+                rule,
+                enabled: true,
+            })
+            .collect();
+        self.inner.store(Arc::new(LiveRules { entries }));
+    }
+
+    /// Appends a new enabled rule to the end of the active rule set.
+    pub fn add_rule(&self, rule: CompiledRule) -> RuleSnapshot {
+        let entry = LiveRuleEntry {
+            rule,
+            enabled: true,
+        };
+        let snap = entry_to_snapshot(&entry);
+        self.inner.rcu(|current| {
+            let mut entries = current.entries.clone();
+            entries.push(entry.clone());
+            Arc::new(LiveRules { entries })
+        });
+        snap
+    }
+
+    /// Removes the rule identified by name or 0-based numeric index.
+    pub fn remove_rule_by_id(&self, id: &str) -> Option<RuleSnapshot> {
+        let mut removed = None;
+        self.inner.rcu(|current| {
+            if let Some(idx) = find_rule_index(&current.entries, id) {
+                let mut entries = current.entries.clone();
+                let entry = entries.remove(idx);
+                removed = Some(entry_to_snapshot(&entry));
+                Arc::new(LiveRules { entries })
+            } else {
+                removed = None;
+                Arc::clone(current)
+            }
+        });
+        removed
     }
 
     /// Toggles the enabled flag of the rule at `index`.
@@ -153,6 +260,32 @@ impl LiveRuleState {
         });
         Ok(count)
     }
+}
+
+fn entry_to_snapshot(entry: &LiveRuleEntry) -> RuleSnapshot {
+    RuleSnapshot {
+        name: entry.rule.name.clone(),
+        method: entry.rule.method.as_ref().map(|m| m.as_str().to_string()),
+        path_pattern: entry.rule.path_pattern.clone(),
+        probability: entry.rule.probability,
+        action_summary: summarize_action(&entry.rule.action),
+        enabled: entry.enabled,
+        has_header_match: entry.rule.has_header_match(),
+        has_query_match: entry.rule.has_query_match(),
+        has_json_match: entry.rule.has_body_match(),
+    }
+}
+
+fn find_rule_index(entries: &[LiveRuleEntry], id: &str) -> Option<usize> {
+    if let Some(pos) = entries.iter().position(|e| e.rule.name == id) {
+        return Some(pos);
+    }
+    if let Ok(idx) = id.parse::<usize>() {
+        if idx < entries.len() {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 /// Human-readable summary of a fault action configuration.

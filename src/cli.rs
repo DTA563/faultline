@@ -197,6 +197,9 @@ pub fn resolve_cli(cli: Cli) -> Result<CliAction, ConfigError> {
                     name: "adhoc_http_error".to_string(),
                     match_method: None,
                     match_path: "*".to_string(),
+                    match_headers: BTreeMap::new(),
+                    match_query: BTreeMap::new(),
+                    match_json: BTreeMap::new(),
                     probability: rate,
                     action: FaultActionConfig::HttpError {
                         status: cli.error_status,
@@ -213,6 +216,9 @@ pub fn resolve_cli(cli: Cli) -> Result<CliAction, ConfigError> {
                     name: "adhoc_latency".to_string(),
                     match_method: None,
                     match_path: "*".to_string(),
+                    match_headers: BTreeMap::new(),
+                    match_query: BTreeMap::new(),
+                    match_json: BTreeMap::new(),
                     probability: 1.0,
                     action: FaultActionConfig::uniform_latency(range.min_ms, range.max_ms),
                 });

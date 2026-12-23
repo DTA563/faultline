@@ -46,6 +46,14 @@ pub enum ConfigError {
         #[source]
         source: globset::Error,
     },
+    #[error("rule '{rule}' has invalid {field} glob '{pattern}': {source}")]
+    InvalidMatchPattern {
+        rule: String,
+        field: String,
+        pattern: String,
+        #[source]
+        source: globset::Error,
+    },
     #[error("rule '{rule}' has invalid probability {value}; expected 0.0 <= p <= 1.0")]
     InvalidProbability { rule: String, value: f64 },
     #[error(
@@ -95,13 +103,19 @@ fn default_match_path() -> String {
     "*".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleConfig {
     pub name: String,
     pub match_method: Option<String>,
     #[serde(default = "default_match_path")]
     pub match_path: String,
+    #[serde(default)]
+    pub match_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub match_query: BTreeMap<String, String>,
+    #[serde(default)]
+    pub match_json: BTreeMap<String, String>,
     pub probability: f64,
     pub action: FaultActionConfig,
 }
@@ -305,7 +319,7 @@ fn validate_upstream(raw: &str) -> Result<Uri, ConfigError> {
     Ok(uri)
 }
 
-fn validate_rule(index: usize, rule: RuleConfig) -> Result<CompiledRule, ConfigError> {
+pub fn validate_rule(index: usize, rule: RuleConfig) -> Result<CompiledRule, ConfigError> {
     let name = rule.name.trim().to_string();
     if name.is_empty() {
         return Err(ConfigError::EmptyRuleName { index });
@@ -483,7 +497,16 @@ fn validate_rule(index: usize, rule: RuleConfig) -> Result<CompiledRule, ConfigE
         FaultActionConfig::DropConnection => {}
     }
 
-    CompiledRule::new(name, method, rule.match_path, rule.probability, rule.action)
+    CompiledRule::new_with_matchers(
+        name,
+        method,
+        rule.match_path,
+        rule.match_headers,
+        rule.match_query,
+        rule.match_json,
+        rule.probability,
+        rule.action,
+    )
 }
 
 #[cfg(test)]
@@ -782,6 +805,67 @@ action = { type = "latency", distribution = "p99_spike", base_ms = 30, spike_ms 
         assert!(matches!(
             Config::from_str(bad_rate).unwrap().validate().unwrap_err(),
             ConfigError::InvalidLatencyParams { .. }
+        ));
+    }
+
+    #[test]
+    fn validates_header_query_and_json_matchers() {
+        let valid = r#"
+[proxy]
+listen = "127.0.0.1:8080"
+upstream = "http://127.0.0.1:3000"
+
+[[rules]]
+name = "rich_match"
+match_method = "POST"
+match_path = "/api/*"
+match_headers = { "x-env" = "staging*" }
+match_query = { "region" = "eu-*" }
+match_json = { "user.tier" = "pro" }
+probability = 1.0
+action = { type = "http_error", status = 429 }
+"#;
+        let cfg = Config::from_str(valid).unwrap().validate().unwrap();
+        assert!(cfg.rules[0].has_header_match());
+        assert!(cfg.rules[0].has_query_match());
+        assert!(cfg.rules[0].has_body_match());
+
+        let bad_header = r#"
+[proxy]
+listen = "127.0.0.1:8080"
+upstream = "http://127.0.0.1:3000"
+
+[[rules]]
+name = "bad_hdr"
+match_headers = { "bad header name" = "x" }
+probability = 1.0
+action = { type = "drop_connection" }
+"#;
+        assert!(matches!(
+            Config::from_str(bad_header)
+                .unwrap()
+                .validate()
+                .unwrap_err(),
+            ConfigError::InvalidHeaderName { .. }
+        ));
+
+        let bad_json_glob = r#"
+[proxy]
+listen = "127.0.0.1:8080"
+upstream = "http://127.0.0.1:3000"
+
+[[rules]]
+name = "bad_json"
+match_json = { "user.role" = "[unclosed" }
+probability = 1.0
+action = { type = "drop_connection" }
+"#;
+        assert!(matches!(
+            Config::from_str(bad_json_glob)
+                .unwrap()
+                .validate()
+                .unwrap_err(),
+            ConfigError::InvalidMatchPattern { .. }
         ));
     }
 }

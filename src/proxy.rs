@@ -30,7 +30,7 @@ use tracing::{debug, warn};
 
 use crate::config::ValidatedConfig;
 use crate::faults::{self, FaultDecision};
-use crate::matcher::CompiledRule;
+use crate::matcher::{CompiledRule, RequestContext};
 use crate::metrics::{bind_and_serve_metrics, MetricsRegistry};
 use crate::reload::{LiveRuleState, ProxyEvent};
 use crate::rng::DeterministicRng;
@@ -422,18 +422,20 @@ fn bad_gateway_response(detail: &str) -> Response<ProxyBody> {
     resp
 }
 
+/// Maximum request body size buffered for JSON field matching (1 MiB).
+const MAX_MATCH_BODY_BYTES: usize = 1024 * 1024;
+
 async fn forward_to_upstream(
     state: &ProxyState,
-    mut req: Request<Incoming>,
+    mut req: Request<ProxyBody>,
 ) -> Result<Response<Incoming>, String> {
     let upstream_uri = build_upstream_uri(&state.upstream, req.uri()).map_err(|e| e.to_string())?;
     *req.uri_mut() = upstream_uri;
     req.headers_mut().insert(HOST, state.host_header.clone());
 
-    let outbound_req = req.map(|b| b.boxed());
     state
         .client
-        .request(outbound_req)
+        .request(req)
         .await
         .map_err(|e| e.to_string())
 }
@@ -445,8 +447,49 @@ async fn handle_request(
     let started = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let query = req.uri().query().map(ToString::to_string);
+    let headers = req.headers().clone();
 
-    let matched = state.live_state.matching_enabled_rules(&method, &path);
+    let needs_body = state
+        .live_state
+        .needs_body_inspection(&method, &path, query.as_deref(), &headers);
+
+    let (req, parsed_json): (Request<ProxyBody>, Option<serde_json::Value>) = if needs_body {
+        let (parts, body) = req.into_parts();
+        let collected = http_body_util::Limited::new(body, MAX_MATCH_BODY_BYTES)
+            .collect()
+            .await;
+        match collected {
+            Ok(data) => {
+                let bytes = data.to_bytes();
+                let json = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+                (Request::from_parts(parts, full_body(bytes)), json)
+            }
+            Err(_) => {
+                let resp = bad_gateway_response("request body exceeded 1 MiB JSON match limit");
+                log_event(
+                    &state,
+                    &method,
+                    &path,
+                    LogTag::Pass,
+                    &resp.status().to_string(),
+                    "(body match limit exceeded)",
+                );
+                return Ok(resp);
+            }
+        }
+    } else {
+        (req.map(|b| b.boxed()), None)
+    };
+
+    let ctx = RequestContext {
+        method: &method,
+        path: &path,
+        query: query.as_deref(),
+        headers: &headers,
+        json_body: parsed_json.as_ref(),
+    };
+    let matched = state.live_state.matching_enabled_rules_for_context(&ctx);
     let matched_refs: Vec<&CompiledRule> = matched.iter().collect();
     let decision = faults::evaluate_fault(&matched_refs, &state.rng);
 

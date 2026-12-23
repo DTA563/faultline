@@ -18,7 +18,9 @@ RUN mkdir src \
         target/release/libfaultline* \
         target/release/deps/faultline* \
         target/release/deps/libfaultline* \
-        target/release/.fingerprint/faultline*
+        target/release/deps/faultline_proxy* \
+        target/release/.fingerprint/faultline* \
+        target/release/.fingerprint/faultline-proxy*
 
 # Compile the real library and binary against cached dependencies.
 COPY src ./src
@@ -27,11 +29,15 @@ RUN touch src/lib.rs src/main.rs \
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
 
+LABEL org.opencontainers.image.source="https://github.com/DTA563/faultline"
+LABEL org.opencontainers.image.description="A deterministic fault-injection reverse proxy in Rust for testing API failures locally and in CI."
+LABEL org.opencontainers.image.licenses="MIT OR Apache-2.0"
+
 COPY --from=builder /app/target/release/faultline /usr/local/bin/faultline
 
-# Default proxy port (8080) and optional Prometheus /metrics port (9090).
-# When using bridge networking, pass --listen 0.0.0.0:8080 (and --metrics-listen 0.0.0.0:9090).
-EXPOSE 8080 9090
+# Default proxy port (8080), Prometheus /metrics port (9090), and Control API port (9091).
+# When using bridge networking, pass --listen 0.0.0.0:8080 (and --metrics-listen / --control-listen).
+EXPOSE 8080 9090 9091
 
 USER nonroot:nonroot
 

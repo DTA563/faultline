@@ -40,6 +40,9 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+      - name: Check examples compile
+        run: cargo check --examples --locked
+
       - name: Validate example configuration
         run: cargo run --locked -- check examples/faultline.toml
 

@@ -35,9 +35,9 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      # Option A (default): build Faultline from its source repository.
-      # Option B: replace this step by pulling a prebuilt image, e.g.
-      #   docker pull ghcr.io/<your-org>/faultline:latest
+      # Option A: pull the published GHCR image (recommended for external repos):
+      #   docker pull ghcr.io/dta563/faultline:latest
+      # Option B (default below): build Faultline from its source repository.
       - name: Build Faultline image
         run: docker build -t faultline:ci .
 

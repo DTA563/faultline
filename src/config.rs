@@ -42,7 +42,9 @@ pub enum ConfigError {
     },
     #[error("rule '{rule}' has invalid probability {value}; expected 0.0 <= p <= 1.0")]
     InvalidProbability { rule: String, value: f64 },
-    #[error("rule '{rule}' has invalid latency range {min_ms}ms..{max_ms}ms; min_ms must be <= max_ms")]
+    #[error(
+        "rule '{rule}' has invalid latency range {min_ms}ms..{max_ms}ms; min_ms must be <= max_ms"
+    )]
     InvalidLatencyRange {
         rule: String,
         min_ms: u64,
@@ -178,24 +180,18 @@ fn validate_upstream(raw: &str) -> Result<Uri, ConfigError> {
         })?;
 
     match uri.scheme_str() {
-        Some("http") => {}
-        Some("https") => {
-            return Err(ConfigError::InvalidUpstream {
-                value: raw.to_string(),
-                reason: "HTTPS upstreams are not yet supported in v0.1 (planned for Phase 2)"
-                    .to_string(),
-            });
-        }
+        Some("http") | Some("https") => {}
         Some(other) => {
             return Err(ConfigError::InvalidUpstream {
                 value: raw.to_string(),
-                reason: format!("unsupported scheme '{other}'; expected 'http'"),
+                reason: format!("unsupported scheme '{other}'; expected 'http' or 'https'"),
             });
         }
         None => {
             return Err(ConfigError::InvalidUpstream {
                 value: raw.to_string(),
-                reason: "missing URL scheme (expected 'http://host:port')".to_string(),
+                reason: "missing URL scheme (expected 'http://host:port' or 'https://host')"
+                    .to_string(),
             });
         }
     }
@@ -325,7 +321,10 @@ action = { type = "drop_connection" }
     fn parses_spec_example_toml() {
         let cfg = Config::from_str(SPEC_TOML).unwrap().validate().unwrap();
         assert_eq!(cfg.listen, "127.0.0.1:8080".parse().unwrap());
-        assert_eq!(cfg.upstream, "http://127.0.0.1:3000".parse::<Uri>().unwrap());
+        assert_eq!(
+            cfg.upstream,
+            "http://127.0.0.1:3000".parse::<Uri>().unwrap()
+        );
         assert_eq!(cfg.seed, Some(42));
         assert_eq!(cfg.rules.len(), 4);
         assert_eq!(cfg.rules[0].name, "slow_checkout");
@@ -417,14 +416,22 @@ bogus = true
     }
 
     #[test]
-    fn rejects_https_in_phase_1_and_missing_host() {
+    fn accepts_https_and_rejects_missing_host_or_bad_scheme() {
         let https = r#"
 [proxy]
 listen = "127.0.0.1:8080"
 upstream = "https://api.stripe.com"
 "#;
-        let err = Config::from_str(https).unwrap().validate().unwrap_err();
-        assert!(err.to_string().contains("Phase 2"));
+        let cfg = Config::from_str(https).unwrap().validate().unwrap();
+        assert_eq!(cfg.upstream.scheme_str(), Some("https"));
+
+        let ftp = r#"
+[proxy]
+listen = "127.0.0.1:8080"
+upstream = "ftp://example.com"
+"#;
+        let err = Config::from_str(ftp).unwrap().validate().unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidUpstream { .. }));
 
         let no_host = r#"
 [proxy]

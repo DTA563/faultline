@@ -12,6 +12,7 @@ use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -59,7 +60,7 @@ struct ProxyState {
     host_header: HeaderValue,
     matcher: Arc<RuleMatcher>,
     rng: DeterministicRng,
-    client: Client<HttpConnector, ProxyBody>,
+    client: Client<HttpsConnector<HttpConnector>, ProxyBody>,
 }
 
 pub fn empty_body() -> ProxyBody {
@@ -130,13 +131,7 @@ enum LogTag {
     Drop,
 }
 
-fn log_event(
-    method: &http::Method,
-    path: &str,
-    tag: LogTag,
-    status_text: &str,
-    detail: &str,
-) {
+fn log_event(method: &http::Method, path: &str, tag: LogTag, status_text: &str, detail: &str) {
     let ts = format_timestamp();
     let padded_tag = match tag {
         LogTag::Pass => format!("{:<9}", "[PASS]"),
@@ -165,9 +160,16 @@ fn log_event(
     println!("{ts}  {method:<5} {path:<20} {colored_tag} {status_text:<19} {detail}");
 }
 
-fn build_client() -> Client<HttpConnector, ProxyBody> {
-    let mut connector = HttpConnector::new();
-    connector.enforce_http(true);
+fn build_client() -> Client<HttpsConnector<HttpConnector>, ProxyBody> {
+    // Use `ring` explicitly on Windows to avoid native cmake/nasm build requirements.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let connector = HttpsConnectorBuilder::new()
+        .with_provider_and_webpki_roots(provider)
+        .expect("failed to build rustls ring TLS config")
+        .https_or_http()
+        .enable_http1()
+        .build();
     Client::builder(TokioExecutor::new()).build(connector)
 }
 
@@ -458,5 +460,10 @@ mod tests {
             build_upstream_uri(&base, &req_root).unwrap().to_string(),
             "http://127.0.0.1:3000/"
         );
+    }
+
+    #[test]
+    fn builds_tls_capable_client_without_panicking() {
+        let _client = build_client();
     }
 }

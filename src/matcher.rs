@@ -70,28 +70,31 @@ impl CompiledRule {
 
         let mut match_headers = Vec::with_capacity(headers.len());
         for (raw_name, pattern) in headers {
-            let header_name =
-                HeaderName::from_str(raw_name.trim()).map_err(|_| ConfigError::InvalidHeaderName {
+            let header_name = HeaderName::from_str(raw_name.trim()).map_err(|_| {
+                ConfigError::InvalidHeaderName {
                     rule: name.clone(),
                     name: raw_name.clone(),
-                })?;
-            let compiled = Glob::new(&pattern).map_err(|source| ConfigError::InvalidMatchPattern {
-                rule: name.clone(),
-                field: format!("match_headers.{header_name}"),
-                pattern: pattern.clone(),
-                source,
+                }
             })?;
+            let compiled =
+                Glob::new(&pattern).map_err(|source| ConfigError::InvalidMatchPattern {
+                    rule: name.clone(),
+                    field: format!("match_headers.{header_name}"),
+                    pattern: pattern.clone(),
+                    source,
+                })?;
             match_headers.push((header_name, pattern, compiled.compile_matcher()));
         }
 
         let mut match_query = Vec::with_capacity(query.len());
         for (key, pattern) in query {
-            let compiled = Glob::new(&pattern).map_err(|source| ConfigError::InvalidMatchPattern {
-                rule: name.clone(),
-                field: format!("match_query.{key}"),
-                pattern: pattern.clone(),
-                source,
-            })?;
+            let compiled =
+                Glob::new(&pattern).map_err(|source| ConfigError::InvalidMatchPattern {
+                    rule: name.clone(),
+                    field: format!("match_query.{key}"),
+                    pattern: pattern.clone(),
+                    source,
+                })?;
             match_query.push((key, pattern, compiled.compile_matcher()));
         }
 
@@ -103,12 +106,13 @@ impl CompiledRule {
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .collect();
-            let compiled = Glob::new(&pattern).map_err(|source| ConfigError::InvalidMatchPattern {
-                rule: name.clone(),
-                field: format!("match_json.{dot_path}"),
-                pattern: pattern.clone(),
-                source,
-            })?;
+            let compiled =
+                Glob::new(&pattern).map_err(|source| ConfigError::InvalidMatchPattern {
+                    rule: name.clone(),
+                    field: format!("match_json.{dot_path}"),
+                    pattern: pattern.clone(),
+                    source,
+                })?;
             match_json.push((segments, dot_path, pattern, compiled.compile_matcher()));
         }
 
@@ -167,9 +171,7 @@ impl CompiledRule {
         if !self.match_query.is_empty() {
             let pairs = parse_query_pairs(query.unwrap_or(""));
             for (key, _raw, glob) in &self.match_query {
-                let any_match = pairs
-                    .iter()
-                    .any(|(k, v)| k == key && glob.is_match(v));
+                let any_match = pairs.iter().any(|(k, v)| k == key && glob.is_match(v));
                 if !any_match {
                     return false;
                 }

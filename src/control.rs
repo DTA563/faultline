@@ -170,7 +170,9 @@ async fn handle_control_request(
                 metrics: state.metrics.snapshot(),
             },
         ),
-        (&Method::GET, ["rules"]) => json_response(StatusCode::OK, &indexed_rules(&state.live_state)),
+        (&Method::GET, ["rules"]) => {
+            json_response(StatusCode::OK, &indexed_rules(&state.live_state))
+        }
         (&Method::POST, ["rules", "enable-all"]) => {
             state.live_state.set_all_enabled(true);
             notify_changed(&state, "Control API enabled all rules".to_string());
@@ -206,10 +208,7 @@ async fn handle_control_request(
             match state.live_state.toggle_rule_by_id(&id) {
                 Some(snap) => {
                     let label = if snap.enabled { "enabled" } else { "disabled" };
-                    notify_changed(
-                        &state,
-                        format!("Control API {label} rule '{}'", snap.name),
-                    );
+                    notify_changed(&state, format!("Control API {label} rule '{}'", snap.name));
                     json_response(StatusCode::OK, &snap)
                 }
                 None => error_response(StatusCode::NOT_FOUND, format!("rule '{id}' not found")),
@@ -264,7 +263,10 @@ async fn handle_control_request(
             Ok(body) => {
                 state.rng.reseed(body.seed);
                 state.current_seed.store(body.seed, Ordering::Relaxed);
-                notify_changed(&state, format!("Control API reseeded PRNG to {}", body.seed));
+                notify_changed(
+                    &state,
+                    format!("Control API reseeded PRNG to {}", body.seed),
+                );
                 json_response(StatusCode::OK, &SeedResponse { seed: body.seed })
             }
             Err(err) => error_response(StatusCode::BAD_REQUEST, err),

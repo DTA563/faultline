@@ -95,7 +95,10 @@ impl LiveRuleState {
     }
 
     /// Returns enabled rules matching `ctx`, preserving config order.
-    pub fn matching_enabled_rules_for_context(&self, ctx: &RequestContext<'_>) -> Vec<CompiledRule> {
+    pub fn matching_enabled_rules_for_context(
+        &self,
+        ctx: &RequestContext<'_>,
+    ) -> Vec<CompiledRule> {
         let snapshot = self.inner.load();
         snapshot
             .entries
@@ -108,11 +111,7 @@ impl LiveRuleState {
     /// Returns display snapshots of all rules (enabled and disabled) in config order.
     pub fn snapshots(&self) -> Vec<RuleSnapshot> {
         let snapshot = self.inner.load();
-        snapshot
-            .entries
-            .iter()
-            .map(entry_to_snapshot)
-            .collect()
+        snapshot.entries.iter().map(entry_to_snapshot).collect()
     }
 
     /// Returns the number of loaded rules.

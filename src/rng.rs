@@ -127,9 +127,7 @@ impl DeterministicRng {
             return target;
         }
         let offset = self.gen_range_u64(0, jitter_ms.saturating_mul(2));
-        target
-            .saturating_add(offset)
-            .saturating_sub(jitter_ms)
+        target.saturating_add(offset).saturating_sub(jitter_ms)
     }
 }
 
@@ -233,7 +231,10 @@ mod tests {
             .map(|_| spike_rng.gen_p99_spike_ms(40, 2000, 0.05, 5))
             .collect();
         let spikes = spike_samples.iter().filter(|&&ms| ms >= 1995).count();
-        assert!(spikes > 5 && spikes < 60, "unexpected spike count: {spikes}");
+        assert!(
+            spikes > 5 && spikes < 60,
+            "unexpected spike count: {spikes}"
+        );
         assert!(spike_samples
             .iter()
             .all(|&ms| (35..=45).contains(&ms) || (1995..=2005).contains(&ms)));

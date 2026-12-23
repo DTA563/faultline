@@ -511,8 +511,7 @@ async fn forward_to_upstream(
     mut req: Request<ProxyBody>,
 ) -> Result<Response<Incoming>, String> {
     let upstream_uri = build_upstream_uri(&state.upstream, req.uri()).map_err(|e| e.to_string())?;
-    let use_h2c =
-        req.version() == Version::HTTP_2 && state.upstream.scheme_str() == Some("http");
+    let use_h2c = req.version() == Version::HTTP_2 && state.upstream.scheme_str() == Some("http");
     let is_h2 = req.version() == Version::HTTP_2;
     *req.uri_mut() = upstream_uri;
 
@@ -575,9 +574,10 @@ async fn handle_request(
     let query = req.uri().query().map(ToString::to_string);
     let headers = req.headers().clone();
 
-    let needs_body = state
-        .live_state
-        .needs_body_inspection(&method, &path, query.as_deref(), &headers);
+    let needs_body =
+        state
+            .live_state
+            .needs_body_inspection(&method, &path, query.as_deref(), &headers);
 
     let (req, parsed_json): (Request<ProxyBody>, Option<serde_json::Value>) = if needs_body {
         let (parts, body) = req.into_parts();

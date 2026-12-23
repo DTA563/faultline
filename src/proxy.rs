@@ -2,6 +2,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::str::FromStr;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -29,6 +30,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::config::ValidatedConfig;
+use crate::control::bind_and_serve_control;
 use crate::faults::{self, FaultDecision};
 use crate::matcher::{CompiledRule, RequestContext};
 use crate::metrics::{bind_and_serve_metrics, MetricsRegistry};
@@ -67,6 +69,7 @@ pub struct ProxyHandle {
     pub addr: SocketAddr,
     pub seed: u64,
     pub metrics_addr: Option<SocketAddr>,
+    pub control_addr: Option<SocketAddr>,
     pub live_state: LiveRuleState,
     pub task: JoinHandle<Result<(), ProxyError>>,
 }
@@ -133,6 +136,7 @@ pub fn print_banner(
     listen: SocketAddr,
     upstream: &Uri,
     metrics_addr: Option<SocketAddr>,
+    control_addr: Option<SocketAddr>,
 ) {
     let mut header = format!(
         "⚡ Faultline v{} | Seed: {} | Proxy: {} -> {}",
@@ -143,6 +147,9 @@ pub fn print_banner(
     );
     if let Some(maddr) = metrics_addr {
         header.push_str(&format!(" | Metrics: http://{maddr}/metrics"));
+    }
+    if let Some(caddr) = control_addr {
+        header.push_str(&format!(" | Control: http://{caddr}"));
     }
     println!("{}", header.if_supports_color(Stream::Stdout, |s| s.bold()));
     println!(
@@ -374,6 +381,28 @@ pub async fn bind_and_serve_with_options(
     };
 
     let live_state = LiveRuleState::from_rules(config.rules);
+    let current_seed = Arc::new(AtomicU64::new(seed));
+    let control_shutdown = Arc::new(Notify::new());
+    let (control_addr, control_task) = match config.control_listen {
+        Some(caddr) => {
+            let signal = control_shutdown.clone();
+            let (bound, handle) = bind_and_serve_control(
+                caddr,
+                live_state.clone(),
+                rng.clone(),
+                metrics.clone(),
+                current_seed,
+                options.event_tx.clone(),
+                async move {
+                    signal.notified().await;
+                },
+            )
+            .await?;
+            (Some(bound), Some(handle))
+        }
+        None => (None, None),
+    };
+
     let state = ProxyState {
         upstream: config.upstream,
         host_header,
@@ -427,6 +456,10 @@ pub async fn bind_and_serve_with_options(
             metrics_shutdown.notify_waiters();
             let _ = m_task.await;
         }
+        if let Some(c_task) = control_task {
+            control_shutdown.notify_waiters();
+            let _ = c_task.await;
+        }
         Ok(())
     });
 
@@ -434,6 +467,7 @@ pub async fn bind_and_serve_with_options(
         addr: local_addr,
         seed,
         metrics_addr,
+        control_addr,
         live_state,
         task,
     })
@@ -445,7 +479,13 @@ pub async fn run_proxy(config: ValidatedConfig) -> Result<(), ProxyError> {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await?;
-    print_banner(handle.seed, handle.addr, &upstream, handle.metrics_addr);
+    print_banner(
+        handle.seed,
+        handle.addr,
+        &upstream,
+        handle.metrics_addr,
+        handle.control_addr,
+    );
     handle
         .task
         .await

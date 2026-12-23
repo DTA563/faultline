@@ -50,6 +50,7 @@ pub struct TuiHeaderInfo {
     pub listen: String,
     pub upstream: String,
     pub metrics_url: Option<String>,
+    pub control_url: Option<String>,
     pub watching: bool,
 }
 
@@ -236,6 +237,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
     ]);
 
     let metrics_text = h.metrics_url.as_deref().unwrap_or("off");
+    let control_text = h.control_url.as_deref().unwrap_or("off");
     let fault_pct = if state.total_requests == 0 {
         0.0
     } else {
@@ -245,6 +247,9 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
     let line2 = Line::from(vec![
         Span::styled("metrics: ", Style::default().fg(Color::DarkGray)),
         Span::raw(metrics_text),
+        Span::styled("  |  ", Style::default().fg(Color::DarkGray)),
+        Span::styled("control: ", Style::default().fg(Color::DarkGray)),
+        Span::raw(control_text),
         Span::styled("  |  ", Style::default().fg(Color::DarkGray)),
         Span::styled("requests: ", Style::default().fg(Color::DarkGray)),
         Span::styled(
@@ -651,6 +656,7 @@ mod tests {
             listen: "127.0.0.1:8080".to_string(),
             upstream: "http://127.0.0.1:3000".to_string(),
             metrics_url: Some("http://127.0.0.1:9090/metrics".to_string()),
+            control_url: None,
             watching: true,
         }
     }

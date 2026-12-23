@@ -124,6 +124,11 @@ async fn run_with_watcher(config: ValidatedConfig, watch_path: PathBuf) -> Resul
                                 .if_supports_color(Stream::Stderr, |s| s.red());
                             eprintln!("{tag} reload failed (keeping previous rules): {error}");
                         }
+                        Ok(ProxyEvent::RulesChanged { summary }) => {
+                            let tag = "[CONTROL]"
+                                .if_supports_color(Stream::Stdout, |s| s.cyan());
+                            println!("{tag} {summary}");
+                        }
                         Ok(ProxyEvent::Request { .. }) => {}
                         Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => break,
@@ -133,7 +138,13 @@ async fn run_with_watcher(config: ValidatedConfig, watch_path: PathBuf) -> Resul
         }
     });
 
-    proxy::print_banner(handle.seed, handle.addr, &upstream, handle.metrics_addr);
+    proxy::print_banner(
+        handle.seed,
+        handle.addr,
+        &upstream,
+        handle.metrics_addr,
+        handle.control_addr,
+    );
     println!("  Watching {} for live rule reloads", watch_path.display());
 
     let _ = tokio::signal::ctrl_c().await;
@@ -196,6 +207,7 @@ async fn run_with_tui(
         metrics_url: handle
             .metrics_addr
             .map(|addr| format!("http://{addr}/metrics")),
+        control_url: handle.control_addr.map(|addr| format!("http://{addr}")),
         watching,
     };
     let initial_rules = snapshots_to_tui_rows(handle.live_state.snapshots());
@@ -241,6 +253,11 @@ async fn run_with_tui(
                             let _ = bridge_update_tx.send(TuiUpdate::StatusBanner(format!(
                                 "Reload failed: {error}"
                             )));
+                        }
+                        Ok(ProxyEvent::RulesChanged { summary }) => {
+                            let rows = snapshots_to_tui_rows(bridge_live_state.snapshots());
+                            let _ = bridge_update_tx.send(TuiUpdate::RulesRefreshed(rows));
+                            let _ = bridge_update_tx.send(TuiUpdate::StatusBanner(summary));
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             let _ = bridge_update_tx.send(TuiUpdate::StatusBanner(format!(

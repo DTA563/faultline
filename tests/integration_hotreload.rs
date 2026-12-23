@@ -103,6 +103,7 @@ seed = 42
         upstream: format!("http://{}", upstream.addr).parse::<Uri>().unwrap(),
         seed: Some(42),
         metrics_listen: None,
+        control_listen: None,
         rules: vec![],
     };
 

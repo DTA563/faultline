@@ -12,6 +12,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -32,12 +33,60 @@ struct MetricsInner {
     by_rule: Mutex<BTreeMap<(String, String), u64>>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleMetricCount {
+    pub rule: String,
+    pub action: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MetricsSnapshot {
+    pub pass: u64,
+    pub jitter: u64,
+    pub fault: u64,
+    pub trunc: u64,
+    pub drop: u64,
+    pub throttle: u64,
+    pub corrupt: u64,
+    pub injected_latency_ms_sum: u64,
+    pub injected_latency_ms_count: u64,
+    pub by_rule: Vec<RuleMetricCount>,
+}
+
 #[derive(Clone, Default)]
 pub struct MetricsRegistry(Arc<MetricsInner>);
 
 impl MetricsRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn snapshot(&self) -> MetricsSnapshot {
+        let by_rule = self
+            .0
+            .by_rule
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|((rule, action), count)| RuleMetricCount {
+                rule: rule.clone(),
+                action: action.clone(),
+                count: *count,
+            })
+            .collect();
+        MetricsSnapshot {
+            pass: self.0.pass.load(Ordering::Relaxed),
+            jitter: self.0.jitter.load(Ordering::Relaxed),
+            fault: self.0.fault.load(Ordering::Relaxed),
+            trunc: self.0.trunc.load(Ordering::Relaxed),
+            drop: self.0.drop.load(Ordering::Relaxed),
+            throttle: self.0.throttle.load(Ordering::Relaxed),
+            corrupt: self.0.corrupt.load(Ordering::Relaxed),
+            injected_latency_ms_sum: self.0.injected_latency_ms_sum.load(Ordering::Relaxed),
+            injected_latency_ms_count: self.0.injected_latency_ms_count.load(Ordering::Relaxed),
+            by_rule,
+        }
     }
 
     pub fn record_pass(&self) {

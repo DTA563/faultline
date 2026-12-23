@@ -96,6 +96,10 @@ pub struct Cli {
     #[arg(long)]
     pub metrics_listen: Option<String>,
 
+    /// Optional address to expose the live JSON Control HTTP API (ad-hoc mode)
+    #[arg(long)]
+    pub control_listen: Option<String>,
+
     /// Launch interactive terminal UI (ad-hoc mode)
     #[arg(long, default_value_t = false)]
     pub tui: bool,
@@ -124,6 +128,10 @@ pub enum Command {
         /// Override Prometheus /metrics listen address
         #[arg(long)]
         metrics_listen: Option<String>,
+
+        /// Override live JSON Control HTTP API listen address
+        #[arg(long)]
+        control_listen: Option<String>,
 
         /// Watch configuration file for changes and hot-reload rules live
         #[arg(long, default_value_t = false)]
@@ -161,6 +169,7 @@ pub fn resolve_cli(cli: Cli) -> Result<CliAction, ConfigError> {
             listen,
             upstream,
             metrics_listen,
+            control_listen,
             watch: _,
             tui: _,
         }) => {
@@ -176,6 +185,9 @@ pub fn resolve_cli(cli: Cli) -> Result<CliAction, ConfigError> {
             }
             if let Some(m) = metrics_listen {
                 cfg.proxy.metrics_listen = Some(m);
+            }
+            if let Some(c) = control_listen {
+                cfg.proxy.control_listen = Some(c);
             }
             Ok(CliAction::Run(cfg.validate()?))
         }
@@ -230,6 +242,7 @@ pub fn resolve_cli(cli: Cli) -> Result<CliAction, ConfigError> {
                     upstream,
                     seed: cli.seed,
                     metrics_listen: cli.metrics_listen,
+                    control_listen: cli.control_listen,
                 },
                 rules,
             };

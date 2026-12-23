@@ -156,6 +156,7 @@ async fn spawn_proxy(
         upstream: format!("http://{upstream_addr}").parse::<Uri>().unwrap(),
         seed,
         metrics_listen: None,
+        control_listen: None,
         rules,
     };
     let (tx, rx) = oneshot::channel::<()>();
@@ -578,6 +579,7 @@ async fn metrics_endpoint_exposes_prometheus_counters() {
         upstream: format!("http://{}", upstream.addr).parse::<Uri>().unwrap(),
         seed: Some(1),
         metrics_listen: Some("127.0.0.1:0".parse().unwrap()),
+        control_listen: None,
         rules: vec![
             rule(
                 "slow",

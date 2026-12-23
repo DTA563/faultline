@@ -361,6 +361,9 @@ pub enum ProxyEvent {
     ConfigReloadFailed {
         error: String,
     },
+    RulesChanged {
+        summary: String,
+    },
 }
 
 /// Watches `path` for changes (via its parent directory so atomic editor saves work)

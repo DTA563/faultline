@@ -33,6 +33,12 @@ pub enum ConfigError {
         #[source]
         source: std::net::AddrParseError,
     },
+    #[error("invalid control_listen address '{value}': {source}")]
+    InvalidControlAddr {
+        value: String,
+        #[source]
+        source: std::net::AddrParseError,
+    },
     #[error("invalid upstream URL '{value}': {reason}")]
     InvalidUpstream { value: String, reason: String },
     #[error("rule #{index} has an empty name")]
@@ -97,6 +103,7 @@ pub struct ProxyConfig {
     pub upstream: String,
     pub seed: Option<u64>,
     pub metrics_listen: Option<String>,
+    pub control_listen: Option<String>,
 }
 
 fn default_match_path() -> String {
@@ -219,6 +226,7 @@ pub struct ValidatedConfig {
     pub upstream: Uri,
     pub seed: Option<u64>,
     pub metrics_listen: Option<SocketAddr>,
+    pub control_listen: Option<SocketAddr>,
     pub rules: Vec<CompiledRule>,
 }
 
@@ -269,6 +277,16 @@ impl Config {
             None => None,
         };
 
+        let control_listen = match self.proxy.control_listen {
+            Some(ref raw) => Some(raw.parse::<SocketAddr>().map_err(|source| {
+                ConfigError::InvalidControlAddr {
+                    value: raw.clone(),
+                    source,
+                }
+            })?),
+            None => None,
+        };
+
         let mut rules = Vec::with_capacity(self.rules.len());
         for (index, rule) in self.rules.into_iter().enumerate() {
             rules.push(validate_rule(index, rule)?);
@@ -279,6 +297,7 @@ impl Config {
             upstream,
             seed: self.proxy.seed,
             metrics_listen,
+            control_listen,
             rules,
         })
     }

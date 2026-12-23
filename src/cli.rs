@@ -4,7 +4,9 @@ use std::str::FromStr;
 
 use clap::{Parser, Subcommand};
 
-use crate::config::{Config, ConfigError, FaultActionConfig, ProxyConfig, RuleConfig, ValidatedConfig};
+use crate::config::{
+    Config, ConfigError, FaultActionConfig, ProxyConfig, RuleConfig, ValidatedConfig,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DurationRange {
@@ -89,6 +91,10 @@ pub struct Cli {
     /// Deterministic PRNG seed for reproducible fault sequences
     #[arg(long)]
     pub seed: Option<u64>,
+
+    /// Optional address to expose Prometheus /metrics endpoint (ad-hoc mode)
+    #[arg(long)]
+    pub metrics_listen: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -110,6 +116,10 @@ pub enum Command {
         /// Override upstream URL
         #[arg(long)]
         upstream: Option<String>,
+
+        /// Override Prometheus /metrics listen address
+        #[arg(long)]
+        metrics_listen: Option<String>,
     },
     /// Validate a faultline.toml configuration file without starting the proxy
     Check {
@@ -138,6 +148,7 @@ pub fn resolve_cli(cli: Cli) -> Result<CliAction, ConfigError> {
             seed,
             listen,
             upstream,
+            metrics_listen,
         }) => {
             let mut cfg = Config::load_raw(&path)?;
             if let Some(s) = seed {
@@ -148,6 +159,9 @@ pub fn resolve_cli(cli: Cli) -> Result<CliAction, ConfigError> {
             }
             if let Some(u) = upstream {
                 cfg.proxy.upstream = u;
+            }
+            if let Some(m) = metrics_listen {
+                cfg.proxy.metrics_listen = Some(m);
             }
             Ok(CliAction::Run(cfg.validate()?))
         }
@@ -198,6 +212,7 @@ pub fn resolve_cli(cli: Cli) -> Result<CliAction, ConfigError> {
                     listen,
                     upstream,
                     seed: cli.seed,
+                    metrics_listen: cli.metrics_listen,
                 },
                 rules,
             };

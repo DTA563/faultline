@@ -27,6 +27,12 @@ pub enum ConfigError {
         #[source]
         source: std::net::AddrParseError,
     },
+    #[error("invalid metrics_listen address '{value}': {source}")]
+    InvalidMetricsAddr {
+        value: String,
+        #[source]
+        source: std::net::AddrParseError,
+    },
     #[error("invalid upstream URL '{value}': {reason}")]
     InvalidUpstream { value: String, reason: String },
     #[error("rule #{index} has an empty name")]
@@ -80,6 +86,7 @@ pub struct ProxyConfig {
     pub listen: String,
     pub upstream: String,
     pub seed: Option<u64>,
+    pub metrics_listen: Option<String>,
 }
 
 fn default_match_path() -> String {
@@ -147,6 +154,7 @@ pub struct ValidatedConfig {
     pub listen: SocketAddr,
     pub upstream: Uri,
     pub seed: Option<u64>,
+    pub metrics_listen: Option<SocketAddr>,
     pub rules: Vec<CompiledRule>,
 }
 
@@ -187,6 +195,16 @@ impl Config {
 
         let upstream = validate_upstream(&self.proxy.upstream)?;
 
+        let metrics_listen = match self.proxy.metrics_listen {
+            Some(ref raw) => Some(raw.parse::<SocketAddr>().map_err(|source| {
+                ConfigError::InvalidMetricsAddr {
+                    value: raw.clone(),
+                    source,
+                }
+            })?),
+            None => None,
+        };
+
         let mut rules = Vec::with_capacity(self.rules.len());
         for (index, rule) in self.rules.into_iter().enumerate() {
             rules.push(validate_rule(index, rule)?);
@@ -196,6 +214,7 @@ impl Config {
             listen,
             upstream,
             seed: self.proxy.seed,
+            metrics_listen,
             rules,
         })
     }

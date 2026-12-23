@@ -24,13 +24,14 @@ use thiserror::Error;
 use time::macros::format_description;
 use time::OffsetDateTime;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::config::ValidatedConfig;
 use crate::faults::{self, FaultDecision};
 use crate::matcher::RuleMatcher;
+use crate::metrics::{bind_and_serve_metrics, MetricsRegistry};
 use crate::rng::DeterministicRng;
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
@@ -55,6 +56,7 @@ pub enum ProxyError {
 pub struct ProxyHandle {
     pub addr: SocketAddr,
     pub seed: u64,
+    pub metrics_addr: Option<SocketAddr>,
     pub task: JoinHandle<Result<(), ProxyError>>,
 }
 
@@ -64,6 +66,7 @@ struct ProxyState {
     host_header: HeaderValue,
     matcher: Arc<RuleMatcher>,
     rng: DeterministicRng,
+    metrics: MetricsRegistry,
     client: Client<HttpsConnector<HttpConnector>, ProxyBody>,
 }
 
@@ -111,14 +114,22 @@ fn format_timestamp() -> String {
         .unwrap_or_else(|_| "00:00:00.000".to_string())
 }
 
-pub fn print_banner(seed: u64, listen: SocketAddr, upstream: &Uri) {
-    let header = format!(
+pub fn print_banner(
+    seed: u64,
+    listen: SocketAddr,
+    upstream: &Uri,
+    metrics_addr: Option<SocketAddr>,
+) {
+    let mut header = format!(
         "⚡ Faultline v{} | Seed: {} | Proxy: {} -> {}",
         env!("CARGO_PKG_VERSION"),
         seed,
         listen,
         upstream
     );
+    if let Some(maddr) = metrics_addr {
+        header.push_str(&format!(" | Metrics: http://{maddr}/metrics"));
+    }
     println!("{}", header.if_supports_color(Stream::Stdout, |s| s.bold()));
     println!(
         "{}",
@@ -266,11 +277,26 @@ pub async fn bind_and_serve(
     let host_header = HeaderValue::from_str(authority.as_str())
         .map_err(|err| ProxyError::InvalidUri(format!("invalid Host header: {err}")))?;
 
+    let metrics = MetricsRegistry::new();
+    let metrics_shutdown = Arc::new(Notify::new());
+    let (metrics_addr, metrics_task) = match config.metrics_listen {
+        Some(maddr) => {
+            let signal = metrics_shutdown.clone();
+            let (bound, handle) = bind_and_serve_metrics(maddr, metrics.clone(), async move {
+                signal.notified().await;
+            })
+            .await?;
+            (Some(bound), Some(handle))
+        }
+        None => (None, None),
+    };
+
     let state = ProxyState {
         upstream: config.upstream,
         host_header,
         matcher: Arc::new(RuleMatcher::new(config.rules)),
         rng,
+        metrics,
         client: build_client(),
     };
 
@@ -308,12 +334,17 @@ pub async fn bind_and_serve(
                 }
             }
         }
+        if let Some(m_task) = metrics_task {
+            metrics_shutdown.notify_waiters();
+            let _ = m_task.await;
+        }
         Ok(())
     });
 
     Ok(ProxyHandle {
         addr: local_addr,
         seed,
+        metrics_addr,
         task,
     })
 }
@@ -324,7 +355,7 @@ pub async fn run_proxy(config: ValidatedConfig) -> Result<(), ProxyError> {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await?;
-    print_banner(handle.seed, handle.addr, &upstream);
+    print_banner(handle.seed, handle.addr, &upstream, handle.metrics_addr);
     handle
         .task
         .await
@@ -370,34 +401,40 @@ async fn handle_request(
     let decision = faults::evaluate_fault(&matched, &state.rng);
 
     match decision {
-        FaultDecision::Pass => match forward_to_upstream(&state, req).await {
-            Ok(resp) => {
-                let status = resp.status();
-                log_event(
-                    &method,
-                    &path,
-                    LogTag::Pass,
-                    &status.to_string(),
-                    &format!("({}ms)", started.elapsed().as_millis()),
-                );
-                Ok(resp.map(|b| b.boxed()))
+        FaultDecision::Pass => {
+            state.metrics.record_pass();
+            match forward_to_upstream(&state, req).await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    log_event(
+                        &method,
+                        &path,
+                        LogTag::Pass,
+                        &status.to_string(),
+                        &format!("({}ms)", started.elapsed().as_millis()),
+                    );
+                    Ok(resp.map(|b| b.boxed()))
+                }
+                Err(err) => {
+                    let resp = bad_gateway_response(&err);
+                    log_event(
+                        &method,
+                        &path,
+                        LogTag::Pass,
+                        &resp.status().to_string(),
+                        &format!("({}ms, upstream error)", started.elapsed().as_millis()),
+                    );
+                    Ok(resp)
+                }
             }
-            Err(err) => {
-                let resp = bad_gateway_response(&err);
-                log_event(
-                    &method,
-                    &path,
-                    LogTag::Pass,
-                    &resp.status().to_string(),
-                    &format!("({}ms, upstream error)", started.elapsed().as_millis()),
-                );
-                Ok(resp)
-            }
-        },
+        }
         FaultDecision::Delay {
             rule_name,
             delay_ms,
         } => {
+            state
+                .metrics
+                .record_fault("jitter", &rule_name, "latency", Some(delay_ms));
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             match forward_to_upstream(&state, req).await {
                 Ok(resp) => {
@@ -430,6 +467,9 @@ async fn handle_request(
             body,
             headers,
         } => {
+            state
+                .metrics
+                .record_fault("fault", &rule_name, "http_error", None);
             let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             let mut resp = Response::new(full_body(body.clone()));
             *resp.status_mut() = status_code;
@@ -456,114 +496,132 @@ async fn handle_request(
         FaultDecision::TruncateResponse {
             rule_name,
             keep_percent,
-        } => match forward_to_upstream(&state, req).await {
-            Ok(resp) => {
-                let (mut parts, body) = resp.into_parts();
-                let collected = body
-                    .collect()
-                    .await
-                    .map_err(|err| ProxyError::Upstream(err.to_string()))?
-                    .to_bytes();
-                let truncated = faults::truncate_bytes(&collected, keep_percent);
+        } => {
+            state
+                .metrics
+                .record_fault("trunc", &rule_name, "truncate_body", None);
+            match forward_to_upstream(&state, req).await {
+                Ok(resp) => {
+                    let (mut parts, body) = resp.into_parts();
+                    let collected = body
+                        .collect()
+                        .await
+                        .map_err(|err| ProxyError::Upstream(err.to_string()))?
+                        .to_bytes();
+                    let truncated = faults::truncate_bytes(&collected, keep_percent);
 
-                parts.headers.remove(TRANSFER_ENCODING);
-                if let Ok(len) = HeaderValue::from_str(&truncated.len().to_string()) {
-                    parts.headers.insert(CONTENT_LENGTH, len);
+                    parts.headers.remove(TRANSFER_ENCODING);
+                    if let Ok(len) = HeaderValue::from_str(&truncated.len().to_string()) {
+                        parts.headers.insert(CONTENT_LENGTH, len);
+                    }
+
+                    log_event(
+                        &method,
+                        &path,
+                        LogTag::Trunc,
+                        &parts.status.to_string(),
+                        &format!("(cut at {keep_percent}% of body, rule: {rule_name})"),
+                    );
+                    Ok(Response::from_parts(parts, full_body(truncated)))
                 }
-
-                log_event(
-                    &method,
-                    &path,
-                    LogTag::Trunc,
-                    &parts.status.to_string(),
-                    &format!("(cut at {keep_percent}% of body, rule: {rule_name})"),
-                );
-                Ok(Response::from_parts(parts, full_body(truncated)))
+                Err(err) => {
+                    let resp = bad_gateway_response(&err);
+                    log_event(
+                        &method,
+                        &path,
+                        LogTag::Trunc,
+                        &resp.status().to_string(),
+                        &format!("(upstream error, rule: {rule_name})"),
+                    );
+                    Ok(resp)
+                }
             }
-            Err(err) => {
-                let resp = bad_gateway_response(&err);
-                log_event(
-                    &method,
-                    &path,
-                    LogTag::Trunc,
-                    &resp.status().to_string(),
-                    &format!("(upstream error, rule: {rule_name})"),
-                );
-                Ok(resp)
-            }
-        },
+        }
         FaultDecision::ThrottleResponse {
             rule_name,
             bytes_per_sec,
-        } => match forward_to_upstream(&state, req).await {
-            Ok(resp) => {
-                let (parts, body) = resp.into_parts();
-                log_event(
-                    &method,
-                    &path,
-                    LogTag::Throttle,
-                    &parts.status.to_string(),
-                    &format!("({bytes_per_sec} B/s, rule: {rule_name})"),
-                );
-                Ok(Response::from_parts(
-                    parts,
-                    throttle_body(body, bytes_per_sec),
-                ))
+        } => {
+            state
+                .metrics
+                .record_fault("throttle", &rule_name, "bandwidth_throttle", None);
+            match forward_to_upstream(&state, req).await {
+                Ok(resp) => {
+                    let (parts, body) = resp.into_parts();
+                    log_event(
+                        &method,
+                        &path,
+                        LogTag::Throttle,
+                        &parts.status.to_string(),
+                        &format!("({bytes_per_sec} B/s, rule: {rule_name})"),
+                    );
+                    Ok(Response::from_parts(
+                        parts,
+                        throttle_body(body, bytes_per_sec),
+                    ))
+                }
+                Err(err) => {
+                    let resp = bad_gateway_response(&err);
+                    log_event(
+                        &method,
+                        &path,
+                        LogTag::Throttle,
+                        &resp.status().to_string(),
+                        &format!("(upstream error, rule: {rule_name})"),
+                    );
+                    Ok(resp)
+                }
             }
-            Err(err) => {
-                let resp = bad_gateway_response(&err);
-                log_event(
-                    &method,
-                    &path,
-                    LogTag::Throttle,
-                    &resp.status().to_string(),
-                    &format!("(upstream error, rule: {rule_name})"),
-                );
-                Ok(resp)
-            }
-        },
+        }
         FaultDecision::CorruptResponse {
             rule_name,
             mode,
             count,
             seed,
-        } => match forward_to_upstream(&state, req).await {
-            Ok(resp) => {
-                let (mut parts, body) = resp.into_parts();
-                let collected = body
-                    .collect()
-                    .await
-                    .map_err(|err| ProxyError::Upstream(err.to_string()))?
-                    .to_bytes();
-                let corrupted = faults::corrupt_payload(&collected, mode, count, seed);
+        } => {
+            state
+                .metrics
+                .record_fault("corrupt", &rule_name, "corrupt_bytes", None);
+            match forward_to_upstream(&state, req).await {
+                Ok(resp) => {
+                    let (mut parts, body) = resp.into_parts();
+                    let collected = body
+                        .collect()
+                        .await
+                        .map_err(|err| ProxyError::Upstream(err.to_string()))?
+                        .to_bytes();
+                    let corrupted = faults::corrupt_payload(&collected, mode, count, seed);
 
-                parts.headers.remove(TRANSFER_ENCODING);
-                if let Ok(len) = HeaderValue::from_str(&corrupted.len().to_string()) {
-                    parts.headers.insert(CONTENT_LENGTH, len);
+                    parts.headers.remove(TRANSFER_ENCODING);
+                    if let Ok(len) = HeaderValue::from_str(&corrupted.len().to_string()) {
+                        parts.headers.insert(CONTENT_LENGTH, len);
+                    }
+
+                    log_event(
+                        &method,
+                        &path,
+                        LogTag::Corrupt,
+                        &parts.status.to_string(),
+                        &format!("(mode: {mode:?}, rule: {rule_name})"),
+                    );
+                    Ok(Response::from_parts(parts, full_body(corrupted)))
                 }
-
-                log_event(
-                    &method,
-                    &path,
-                    LogTag::Corrupt,
-                    &parts.status.to_string(),
-                    &format!("(mode: {mode:?}, rule: {rule_name})"),
-                );
-                Ok(Response::from_parts(parts, full_body(corrupted)))
+                Err(err) => {
+                    let resp = bad_gateway_response(&err);
+                    log_event(
+                        &method,
+                        &path,
+                        LogTag::Corrupt,
+                        &resp.status().to_string(),
+                        &format!("(upstream error, rule: {rule_name})"),
+                    );
+                    Ok(resp)
+                }
             }
-            Err(err) => {
-                let resp = bad_gateway_response(&err);
-                log_event(
-                    &method,
-                    &path,
-                    LogTag::Corrupt,
-                    &resp.status().to_string(),
-                    &format!("(upstream error, rule: {rule_name})"),
-                );
-                Ok(resp)
-            }
-        },
+        }
         FaultDecision::DropConnection { rule_name } => {
+            state
+                .metrics
+                .record_fault("drop", &rule_name, "drop_connection", None);
             log_event(
                 &method,
                 &path,

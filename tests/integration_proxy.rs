@@ -155,6 +155,7 @@ async fn spawn_proxy(
         listen: "127.0.0.1:0".parse().unwrap(),
         upstream: format!("http://{upstream_addr}").parse::<Uri>().unwrap(),
         seed,
+        metrics_listen: None,
         rules,
     };
     let (tx, rx) = oneshot::channel::<()>();
@@ -573,6 +574,97 @@ async fn corrupt_bytes_breaks_json_utf8_and_flips_deterministically() {
     let b = flip_once().await;
     assert_eq!(a.len(), 100);
     assert_eq!(a, b);
+}
+
+#[tokio::test]
+async fn metrics_endpoint_exposes_prometheus_counters() {
+    let upstream = spawn_mock_upstream().await;
+    let config = ValidatedConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream: format!("http://{}", upstream.addr).parse::<Uri>().unwrap(),
+        seed: Some(1),
+        metrics_listen: Some("127.0.0.1:0".parse().unwrap()),
+        rules: vec![
+            rule(
+                "slow",
+                None,
+                "/slow",
+                1.0,
+                FaultActionConfig::Latency {
+                    min_ms: 10,
+                    max_ms: 10,
+                },
+            ),
+            rule(
+                "err",
+                None,
+                "/err",
+                1.0,
+                FaultActionConfig::HttpError {
+                    status: 503,
+                    body: None,
+                    headers: BTreeMap::new(),
+                },
+            ),
+        ],
+    };
+    let (tx, rx) = oneshot::channel::<()>();
+    let handle = proxy::bind_and_serve(config, async move {
+        let _ = rx.await;
+    })
+    .await
+    .unwrap();
+    let metrics_addr = handle.metrics_addr.unwrap();
+    let c = client();
+
+    assert_eq!(
+        c.get(format!("http://{}/ok", handle.addr))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        c.get(format!("http://{}/slow", handle.addr))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        c.get(format!("http://{}/err", handle.addr))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    let metrics_resp = c
+        .get(format!("http://{metrics_addr}/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    assert!(metrics_resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("text/plain"));
+    let body = metrics_resp.text().await.unwrap();
+    assert!(body.contains("faultline_requests_total{outcome=\"pass\"} 1"));
+    assert!(body.contains("faultline_requests_total{outcome=\"jitter\"} 1"));
+    assert!(body.contains("faultline_requests_total{outcome=\"fault\"} 1"));
+    assert!(body.contains("faultline_faults_injected_total{rule=\"slow\",action=\"latency\"} 1"));
+    assert!(body.contains("faultline_faults_injected_total{rule=\"err\",action=\"http_error\"} 1"));
+    assert!(body.contains("faultline_injected_latency_ms_sum 10"));
+    assert!(body.contains("faultline_injected_latency_ms_count 1"));
+
+    let _ = tx.send(());
 }
 
 #[test]

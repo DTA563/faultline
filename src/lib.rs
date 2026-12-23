@@ -4,5 +4,6 @@ pub mod cli;
 pub mod config;
 pub mod faults;
 pub mod matcher;
+pub mod metrics;
 pub mod proxy;
 pub mod rng;

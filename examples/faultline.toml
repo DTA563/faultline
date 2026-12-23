@@ -1,8 +1,9 @@
 [proxy]
 listen = "127.0.0.1:8080"
-upstream = "http://127.0.0.1:3000" # Also supports https:// upstreams (rustls + webpki-roots)
+upstream = "http://127.0.0.1:3000" # Also supports https://, HTTP/2 (h2c/gRPC), and WebSocket (/ws)
 seed = 42 # Optional; random if omitted and printed on startup
 # metrics_listen = "127.0.0.1:9090" # Optional Prometheus /metrics endpoint
+# control_listen = "127.0.0.1:9091" # Optional live JSON Control HTTP API
 
 [[rules]]
 name = "slow_checkout"
@@ -42,3 +43,26 @@ action = { type = "drop_connection" }
 # match_path = "/api/profile"
 # probability = 0.10
 # action = { type = "corrupt_json", mode = "broken_json" } # or "invalid_utf8", "flip_bytes" with count = 4
+
+# Additional v0.4 examples (advanced matching + latency distributions):
+# [[rules]]
+# name = "vip_checkout_spike"
+# match_method = "POST"
+# match_path = "/api/checkout/*"
+# match_headers = { "X-Env" = "staging-*" }
+# match_query = { "region" = "eu-*" }
+# match_json = { "user.tier" = "vip" }
+# probability = 1.0
+# action = { type = "latency", distribution = "p99_spike", base_ms = 35, spike_ms = 2500, spike_rate = 0.05, jitter_ms = 5 }
+#
+# [[rules]]
+# name = "normal_latency"
+# match_path = "/api/orders"
+# probability = 0.5
+# action = { type = "latency", distribution = "normal", mean_ms = 180, std_dev_ms = 40, min_ms = 50, max_ms = 400 }
+#
+# [[rules]]
+# name = "log_normal_latency"
+# match_path = "/api/export/*"
+# probability = 0.5
+# action = { type = "latency", distribution = "log_normal", median_ms = 120, sigma = 0.6, min_ms = 20, max_ms = 3000 }

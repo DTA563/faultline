@@ -2,6 +2,8 @@
 
 A deterministic fault-injection reverse proxy in Rust for testing API failures locally and in CI.
 
+New to Faultline? Read the [Plain-English Walkthrough](walkthrough.md) for a step-by-step guide with no code required.
+
 ## Features (v0.3)
 
 - **Seed-based determinism:** Uses `ChaCha8Rng` seeded from a `u64` so any failing CI run can be replayed identically with `--seed`.

@@ -1,0 +1,117 @@
+# Example GitHub Actions workflow running Faultline as a deterministic CI sidecar.
+# Copy this file to `.github/workflows/chaos-tests.yml` in your application repo
+# and replace the upstream start and integration test commands with your own.
+#
+# To replay a failing CI run locally with the exact same fault sequence, run
+# Faultline with the same `--seed` value printed in the job logs (default: 42).
+
+name: Integration Tests (with Faultline Chaos Sidecar)
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "Deterministic Faultline PRNG seed to replay"
+        required: false
+        default: "42"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  chaos-integration:
+    name: Integration tests under deterministic faults
+    runs-on: ubuntu-latest
+    env:
+      # Deterministic seed used for every CI run; override via workflow_dispatch to replay.
+      FAULTLINE_SEED: ${{ inputs.seed || '42' }}
+      UPSTREAM_URL: http://127.0.0.1:3000
+      PROXY_URL: http://127.0.0.1:8080
+      METRICS_URL: http://127.0.0.1:9090
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      # Option A (default): build Faultline from its source repository.
+      # Option B: replace this step by pulling a prebuilt image, e.g.
+      #   docker pull ghcr.io/<your-org>/faultline:latest
+      - name: Build Faultline image
+        run: docker build -t faultline:ci .
+
+      - name: Start upstream service under test
+        run: |
+          # Replace with the command that starts your real upstream or mock server on :3000.
+          python3 -m http.server 3000 --bind 127.0.0.1 </dev/null >/tmp/upstream.log 2>&1 &
+          echo $! > /tmp/upstream.pid
+          for i in $(seq 1 30); do
+            if curl --fail --silent "$UPSTREAM_URL/" >/dev/null; then
+              exit 0
+            fi
+            sleep 0.2
+          done
+          echo "Upstream failed to become ready" >&2
+          cat /tmp/upstream.log >&2
+          exit 1
+
+      - name: Start Faultline sidecar (--seed 42)
+        run: |
+          # Ad-hoc chaos mode (use --seed "$FAULTLINE_SEED" to replay any CI failure).
+          #
+          # Config-file alternative (mount your faultline.toml read-only):
+          #   docker run -d --name faultline --network host \
+          #     -v "${{ github.workspace }}/faultline.toml:/etc/faultline/faultline.toml:ro" \
+          #     faultline:ci up --config /etc/faultline/faultline.toml \
+          #     --listen 127.0.0.1:8080 --metrics-listen 127.0.0.1:9090 --seed 42
+          docker run -d \
+            --name faultline \
+            --network host \
+            faultline:ci \
+            --listen 127.0.0.1:8080 \
+            --upstream "$UPSTREAM_URL" \
+            --latency 50ms..250ms \
+            --error-rate 0.15 \
+            --error-status 503 \
+            --metrics-listen 127.0.0.1:9090 \
+            --seed "$FAULTLINE_SEED"
+
+          # Wait until the Prometheus /metrics endpoint responds.
+          for i in $(seq 1 30); do
+            if curl --fail --silent "$METRICS_URL/metrics" >/dev/null; then
+              exit 0
+            fi
+            sleep 0.2
+          done
+          echo "Faultline failed to become ready" >&2
+          docker logs faultline >&2 || true
+          exit 1
+
+      - name: Run integration tests through Faultline
+        env:
+          API_BASE_URL: http://127.0.0.1:8080
+        run: |
+          # Replace with your test command (e.g. pytest, npm test, cargo test).
+          # Your client sends requests to $API_BASE_URL instead of $UPSTREAM_URL.
+          echo "Sending 10 deterministic requests through $API_BASE_URL (seed: $FAULTLINE_SEED)"
+          for i in $(seq 1 10); do
+            code=$(curl --silent --output /dev/null --write-out "%{http_code}" "$API_BASE_URL/")
+            echo "Request $i -> HTTP $code"
+          done
+
+      - name: Collect Faultline metrics and logs
+        if: always()
+        run: |
+          echo "=== Faultline Prometheus Metrics ==="
+          curl --fail --silent "$METRICS_URL/metrics" || echo "(metrics endpoint unreachable)"
+          echo "=== Faultline Container Logs ==="
+          docker logs faultline || true
+
+      - name: Stop Faultline sidecar and upstream
+        if: always()
+        run: |
+          docker rm -f faultline >/dev/null 2>&1 || true
+          if [ -f /tmp/upstream.pid ]; then
+            kill "$(cat /tmp/upstream.pid)" >/dev/null 2>&1 || true
+          fi

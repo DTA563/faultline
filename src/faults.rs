@@ -7,7 +7,7 @@ use bytes::Bytes;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
-use crate::config::{CorruptMode, FaultActionConfig};
+use crate::config::{CorruptMode, FaultActionConfig, LatencyDistribution};
 use crate::matcher::CompiledRule;
 use crate::rng::DeterministicRng;
 
@@ -54,10 +54,47 @@ pub fn evaluate_fault(matched_rules: &[&CompiledRule], rng: &DeterministicRng) -
         }
 
         return match &rule.action {
-            FaultActionConfig::Latency { min_ms, max_ms } => FaultDecision::Delay {
-                rule_name: rule.name.clone(),
-                delay_ms: rng.gen_range_u64(*min_ms, *max_ms),
-            },
+            FaultActionConfig::Latency {
+                distribution,
+                min_ms,
+                max_ms,
+                mean_ms,
+                std_dev_ms,
+                median_ms,
+                sigma,
+                base_ms,
+                spike_ms,
+                spike_rate,
+                jitter_ms,
+            } => {
+                let delay_ms = match distribution {
+                    LatencyDistribution::Uniform => {
+                        rng.gen_range_u64(min_ms.unwrap_or(0), max_ms.unwrap_or(0))
+                    }
+                    LatencyDistribution::Normal => rng.gen_normal_ms(
+                        mean_ms.unwrap_or(0.0),
+                        std_dev_ms.unwrap_or(0.0),
+                        *min_ms,
+                        *max_ms,
+                    ),
+                    LatencyDistribution::LogNormal => rng.gen_log_normal_ms(
+                        median_ms.unwrap_or(1.0),
+                        sigma.unwrap_or(0.0),
+                        *min_ms,
+                        *max_ms,
+                    ),
+                    LatencyDistribution::P99Spike => rng.gen_p99_spike_ms(
+                        base_ms.unwrap_or(0),
+                        spike_ms.unwrap_or(0),
+                        spike_rate.unwrap_or(0.01),
+                        jitter_ms.unwrap_or(0),
+                    ),
+                };
+                FaultDecision::Delay {
+                    rule_name: rule.name.clone(),
+                    delay_ms,
+                }
+            }
             FaultActionConfig::HttpError {
                 status,
                 body,
@@ -202,14 +239,7 @@ mod tests {
 
     #[test]
     fn sequence_replays_identically_with_same_seed() {
-        let r1 = rule(
-            "slow",
-            0.3,
-            FaultActionConfig::Latency {
-                min_ms: 100,
-                max_ms: 500,
-            },
-        );
+        let r1 = rule("slow", 0.3, FaultActionConfig::uniform_latency(100, 500));
         let r2 = rule(
             "trunc",
             0.3,
@@ -278,5 +308,69 @@ mod tests {
             corrupt_payload(b"", CorruptMode::FlipBytes, 4, 99),
             Bytes::new()
         );
+    }
+
+    #[test]
+    fn evaluates_all_latency_distributions_deterministically() {
+        let normal = rule(
+            "norm",
+            1.0,
+            FaultActionConfig::Latency {
+                distribution: LatencyDistribution::Normal,
+                min_ms: Some(10),
+                max_ms: Some(500),
+                mean_ms: Some(150.0),
+                std_dev_ms: Some(30.0),
+                median_ms: None,
+                sigma: None,
+                base_ms: None,
+                spike_ms: None,
+                spike_rate: None,
+                jitter_ms: None,
+            },
+        );
+        let log_normal = rule(
+            "lognorm",
+            1.0,
+            FaultActionConfig::Latency {
+                distribution: LatencyDistribution::LogNormal,
+                min_ms: Some(5),
+                max_ms: Some(2000),
+                mean_ms: None,
+                std_dev_ms: None,
+                median_ms: Some(100.0),
+                sigma: Some(0.5),
+                base_ms: None,
+                spike_ms: None,
+                spike_rate: None,
+                jitter_ms: None,
+            },
+        );
+        let p99 = rule(
+            "p99",
+            1.0,
+            FaultActionConfig::Latency {
+                distribution: LatencyDistribution::P99Spike,
+                min_ms: None,
+                max_ms: None,
+                mean_ms: None,
+                std_dev_ms: None,
+                median_ms: None,
+                sigma: None,
+                base_ms: Some(25),
+                spike_ms: Some(1500),
+                spike_rate: Some(0.1),
+                jitter_ms: Some(5),
+            },
+        );
+
+        let rng_a = DeterministicRng::new(42);
+        let rng_b = DeterministicRng::new(42);
+        for r in [&normal, &log_normal, &p99] {
+            let da = evaluate_fault(&[r], &rng_a);
+            let db = evaluate_fault(&[r], &rng_b);
+            assert_eq!(da, db);
+            assert!(matches!(da, FaultDecision::Delay { .. }));
+        }
     }
 }

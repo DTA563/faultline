@@ -214,10 +214,7 @@ pub fn resolve_cli(cli: Cli) -> Result<CliAction, ConfigError> {
                     match_method: None,
                     match_path: "*".to_string(),
                     probability: 1.0,
-                    action: FaultActionConfig::Latency {
-                        min_ms: range.min_ms,
-                        max_ms: range.max_ms,
-                    },
+                    action: FaultActionConfig::uniform_latency(range.min_ms, range.max_ms),
                 });
             }
 
@@ -301,8 +298,9 @@ mod tests {
         assert!(matches!(
             cfg.rules[1].action,
             FaultActionConfig::Latency {
-                min_ms: 200,
-                max_ms: 1500
+                min_ms: Some(200),
+                max_ms: Some(1500),
+                ..
             }
         ));
 

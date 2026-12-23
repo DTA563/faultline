@@ -13,7 +13,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::config::{Config, ConfigError, CorruptMode, FaultActionConfig};
+use crate::config::{Config, ConfigError, CorruptMode, FaultActionConfig, LatencyDistribution};
 use crate::matcher::CompiledRule;
 use crate::proxy::ProxyError;
 
@@ -158,12 +158,43 @@ impl LiveRuleState {
 /// Human-readable summary of a fault action configuration.
 pub fn summarize_action(action: &FaultActionConfig) -> String {
     match action {
-        FaultActionConfig::Latency { min_ms, max_ms } if min_ms == max_ms => {
-            format!("latency {min_ms}ms")
-        }
-        FaultActionConfig::Latency { min_ms, max_ms } => {
-            format!("latency {min_ms}..{max_ms}ms")
-        }
+        FaultActionConfig::Latency {
+            distribution,
+            min_ms,
+            max_ms,
+            mean_ms,
+            std_dev_ms,
+            median_ms,
+            sigma,
+            base_ms,
+            spike_ms,
+            ..
+        } => match distribution {
+            LatencyDistribution::Uniform => {
+                let min = min_ms.unwrap_or(0);
+                let max = max_ms.unwrap_or(min);
+                if min == max {
+                    format!("latency {min}ms")
+                } else {
+                    format!("latency {min}..{max}ms")
+                }
+            }
+            LatencyDistribution::Normal => {
+                let mean = mean_ms.unwrap_or(0.0).round() as u64;
+                let std_dev = std_dev_ms.unwrap_or(0.0).round() as u64;
+                format!("normal {mean}+-{std_dev}ms")
+            }
+            LatencyDistribution::LogNormal => {
+                let median = median_ms.unwrap_or(0.0).round() as u64;
+                let sig = sigma.unwrap_or(0.0);
+                format!("lognorm med={median}ms s={sig:.2}")
+            }
+            LatencyDistribution::P99Spike => {
+                let base = base_ms.unwrap_or(0);
+                let spike = spike_ms.unwrap_or(0);
+                format!("p99 {base}/{spike}ms")
+            }
+        },
         FaultActionConfig::HttpError { status, .. } => format!("http {status}"),
         FaultActionConfig::TruncateBody { keep_percent } => {
             format!("truncate {keep_percent}%")

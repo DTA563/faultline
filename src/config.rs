@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, StatusCode, Uri};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::matcher::CompiledRule;
@@ -56,6 +56,8 @@ pub enum ConfigError {
         min_ms: u64,
         max_ms: u64,
     },
+    #[error("rule '{rule}' has invalid latency parameters: {reason}")]
+    InvalidLatencyParams { rule: String, reason: String },
     #[error("rule '{rule}' has invalid HTTP status code {status}")]
     InvalidStatusCode { rule: String, status: u16 },
     #[error("rule '{rule}' has invalid header name '{name}'")]
@@ -104,12 +106,22 @@ pub struct RuleConfig {
     pub action: FaultActionConfig,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CorruptMode {
     BrokenJson,
     InvalidUtf8,
     FlipBytes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LatencyDistribution {
+    #[default]
+    Uniform,
+    Normal,
+    LogNormal,
+    P99Spike,
 }
 
 fn default_corrupt_mode() -> CorruptMode {
@@ -120,12 +132,32 @@ fn default_flip_count() -> usize {
     4
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FaultActionConfig {
     Latency {
-        min_ms: u64,
-        max_ms: u64,
+        #[serde(default)]
+        distribution: LatencyDistribution,
+        #[serde(default)]
+        min_ms: Option<u64>,
+        #[serde(default)]
+        max_ms: Option<u64>,
+        #[serde(default)]
+        mean_ms: Option<f64>,
+        #[serde(default)]
+        std_dev_ms: Option<f64>,
+        #[serde(default)]
+        median_ms: Option<f64>,
+        #[serde(default)]
+        sigma: Option<f64>,
+        #[serde(default)]
+        base_ms: Option<u64>,
+        #[serde(default)]
+        spike_ms: Option<u64>,
+        #[serde(default)]
+        spike_rate: Option<f64>,
+        #[serde(default)]
+        jitter_ms: Option<u64>,
     },
     HttpError {
         status: u16,
@@ -147,6 +179,24 @@ pub enum FaultActionConfig {
         count: usize,
     },
     DropConnection,
+}
+
+impl FaultActionConfig {
+    pub fn uniform_latency(min_ms: u64, max_ms: u64) -> Self {
+        Self::Latency {
+            distribution: LatencyDistribution::Uniform,
+            min_ms: Some(min_ms),
+            max_ms: Some(max_ms),
+            mean_ms: None,
+            std_dev_ms: None,
+            median_ms: None,
+            sigma: None,
+            base_ms: None,
+            spike_ms: None,
+            spike_rate: None,
+            jitter_ms: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -288,13 +338,104 @@ fn validate_rule(index: usize, rule: RuleConfig) -> Result<CompiledRule, ConfigE
     }
 
     match &rule.action {
-        FaultActionConfig::Latency { min_ms, max_ms } => {
-            if min_ms > max_ms {
-                return Err(ConfigError::InvalidLatencyRange {
-                    rule: name,
-                    min_ms: *min_ms,
-                    max_ms: *max_ms,
-                });
+        FaultActionConfig::Latency {
+            distribution,
+            min_ms,
+            max_ms,
+            mean_ms,
+            std_dev_ms,
+            median_ms,
+            sigma,
+            base_ms,
+            spike_ms,
+            spike_rate,
+            jitter_ms: _,
+        } => {
+            if let (Some(min), Some(max)) = (min_ms, max_ms) {
+                if min > max {
+                    return Err(ConfigError::InvalidLatencyRange {
+                        rule: name,
+                        min_ms: *min,
+                        max_ms: *max,
+                    });
+                }
+            }
+            match distribution {
+                LatencyDistribution::Uniform => {
+                    if min_ms.is_none() || max_ms.is_none() {
+                        return Err(ConfigError::InvalidLatencyParams {
+                            rule: name,
+                            reason: "uniform latency requires min_ms and max_ms".to_string(),
+                        });
+                    }
+                }
+                LatencyDistribution::Normal => {
+                    let Some(mean) = mean_ms else {
+                        return Err(ConfigError::InvalidLatencyParams {
+                            rule: name,
+                            reason: "normal latency requires mean_ms".to_string(),
+                        });
+                    };
+                    let Some(std_dev) = std_dev_ms else {
+                        return Err(ConfigError::InvalidLatencyParams {
+                            rule: name,
+                            reason: "normal latency requires std_dev_ms".to_string(),
+                        });
+                    };
+                    if !mean.is_finite() || *mean < 0.0 {
+                        return Err(ConfigError::InvalidLatencyParams {
+                            rule: name,
+                            reason: "mean_ms must be finite and >= 0".to_string(),
+                        });
+                    }
+                    if !std_dev.is_finite() || *std_dev < 0.0 {
+                        return Err(ConfigError::InvalidLatencyParams {
+                            rule: name,
+                            reason: "std_dev_ms must be finite and >= 0".to_string(),
+                        });
+                    }
+                }
+                LatencyDistribution::LogNormal => {
+                    let Some(median) = median_ms else {
+                        return Err(ConfigError::InvalidLatencyParams {
+                            rule: name,
+                            reason: "log_normal latency requires median_ms".to_string(),
+                        });
+                    };
+                    let Some(sig) = sigma else {
+                        return Err(ConfigError::InvalidLatencyParams {
+                            rule: name,
+                            reason: "log_normal latency requires sigma".to_string(),
+                        });
+                    };
+                    if !median.is_finite() || *median <= 0.0 {
+                        return Err(ConfigError::InvalidLatencyParams {
+                            rule: name,
+                            reason: "median_ms must be finite and > 0".to_string(),
+                        });
+                    }
+                    if !sig.is_finite() || *sig < 0.0 {
+                        return Err(ConfigError::InvalidLatencyParams {
+                            rule: name,
+                            reason: "sigma must be finite and >= 0".to_string(),
+                        });
+                    }
+                }
+                LatencyDistribution::P99Spike => {
+                    if base_ms.is_none() || spike_ms.is_none() {
+                        return Err(ConfigError::InvalidLatencyParams {
+                            rule: name,
+                            reason: "p99_spike latency requires base_ms and spike_ms".to_string(),
+                        });
+                    }
+                    let rate = spike_rate.unwrap_or(0.01);
+                    if !rate.is_finite() || !(0.0..=1.0).contains(&rate) {
+                        return Err(ConfigError::InvalidLatencyParams {
+                            rule: name,
+                            reason: "spike_rate must be finite and within 0.0..=1.0".to_string(),
+                        });
+                    }
+                }
             }
         }
         FaultActionConfig::HttpError {
@@ -573,5 +714,74 @@ action = { type = "corrupt_json" }
                 count: 4
             }
         );
+    }
+
+    #[test]
+    fn validates_latency_distributions() {
+        let normal = r#"
+[proxy]
+listen = "127.0.0.1:8080"
+upstream = "http://127.0.0.1:3000"
+
+[[rules]]
+name = "norm"
+probability = 1.0
+action = { type = "latency", distribution = "normal", mean_ms = 200, std_dev_ms = 40, min_ms = 50, max_ms = 400 }
+"#;
+        assert!(Config::from_str(normal).unwrap().validate().is_ok());
+
+        let log_normal = r#"
+[proxy]
+listen = "127.0.0.1:8080"
+upstream = "http://127.0.0.1:3000"
+
+[[rules]]
+name = "lognorm"
+probability = 1.0
+action = { type = "latency", distribution = "log_normal", median_ms = 120, sigma = 0.6 }
+"#;
+        assert!(Config::from_str(log_normal).unwrap().validate().is_ok());
+
+        let p99 = r#"
+[proxy]
+listen = "127.0.0.1:8080"
+upstream = "http://127.0.0.1:3000"
+
+[[rules]]
+name = "tail"
+probability = 1.0
+action = { type = "latency", distribution = "p99_spike", base_ms = 30, spike_ms = 2500, spike_rate = 0.05, jitter_ms = 5 }
+"#;
+        assert!(Config::from_str(p99).unwrap().validate().is_ok());
+
+        let missing = r#"
+[proxy]
+listen = "127.0.0.1:8080"
+upstream = "http://127.0.0.1:3000"
+
+[[rules]]
+name = "bad_norm"
+probability = 1.0
+action = { type = "latency", distribution = "normal", mean_ms = 200 }
+"#;
+        assert!(matches!(
+            Config::from_str(missing).unwrap().validate().unwrap_err(),
+            ConfigError::InvalidLatencyParams { .. }
+        ));
+
+        let bad_rate = r#"
+[proxy]
+listen = "127.0.0.1:8080"
+upstream = "http://127.0.0.1:3000"
+
+[[rules]]
+name = "bad_p99"
+probability = 1.0
+action = { type = "latency", distribution = "p99_spike", base_ms = 30, spike_ms = 2500, spike_rate = 1.5 }
+"#;
+        assert!(matches!(
+            Config::from_str(bad_rate).unwrap().validate().unwrap_err(),
+            ConfigError::InvalidLatencyParams { .. }
+        ));
     }
 }

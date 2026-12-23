@@ -291,10 +291,7 @@ async fn deterministic_seed_replay_is_identical() {
             None,
             "/json100",
             0.50,
-            FaultActionConfig::Latency {
-                min_ms: 5,
-                max_ms: 15,
-            },
+            FaultActionConfig::uniform_latency(5, 15),
         ),
     ];
 
@@ -336,10 +333,7 @@ async fn latency_fault_injects_expected_delay() {
             None,
             "*",
             1.0,
-            FaultActionConfig::Latency {
-                min_ms: 120,
-                max_ms: 200,
-            },
+            FaultActionConfig::uniform_latency(120, 200),
         )],
     )
     .await;
@@ -590,10 +584,7 @@ async fn metrics_endpoint_exposes_prometheus_counters() {
                 None,
                 "/slow",
                 1.0,
-                FaultActionConfig::Latency {
-                    min_ms: 10,
-                    max_ms: 10,
-                },
+                FaultActionConfig::uniform_latency(10, 10),
             ),
             rule(
                 "err",

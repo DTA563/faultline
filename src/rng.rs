@@ -92,6 +92,9 @@ mod tests {
         let (rng, seed) = DeterministicRng::from_optional_seed(Some(991_042));
         assert_eq!(seed, 991_042);
         let direct = DeterministicRng::new(991_042);
-        assert_eq!(rng.gen_range_u64(0, 10_000), direct.gen_range_u64(0, 10_000));
+        assert_eq!(
+            rng.gen_range_u64(0, 10_000),
+            direct.gen_range_u64(0, 10_000)
+        );
     }
 }

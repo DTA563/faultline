@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
+use owo_colors::{OwoColorize, Stream};
 use tokio::sync::{broadcast, mpsc, Notify};
 use tracing_subscriber::EnvFilter;
 
@@ -87,11 +88,12 @@ async fn run_with_watcher(config: ValidatedConfig, watch_path: PathBuf) -> Resul
     })
     .await?;
 
+    let (event_tx, mut event_rx) = broadcast::channel::<ProxyEvent>(64);
     let watcher_shutdown = shutdown.clone();
     let watcher_task = match reload::start_config_watcher(
         watch_path.clone(),
         handle.live_state.clone(),
-        None,
+        Some(event_tx),
         async move {
             watcher_shutdown.notified().await;
         },
@@ -104,6 +106,33 @@ async fn run_with_watcher(config: ValidatedConfig, watch_path: PathBuf) -> Resul
         }
     };
 
+    let watch_log_shutdown = shutdown.clone();
+    let watch_path_display = watch_path.display().to_string();
+    let watch_log_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = watch_log_shutdown.notified() => break,
+                event = event_rx.recv() => {
+                    match event {
+                        Ok(ProxyEvent::ConfigReloaded { rule_count }) => {
+                            let tag = "[RELOAD]"
+                                .if_supports_color(Stream::Stdout, |s| s.cyan());
+                            println!("{tag} reloaded {watch_path_display} ({rule_count} rules)");
+                        }
+                        Ok(ProxyEvent::ConfigReloadFailed { error }) => {
+                            let tag = "[RELOAD ERR]"
+                                .if_supports_color(Stream::Stderr, |s| s.red());
+                            eprintln!("{tag} reload failed (keeping previous rules): {error}");
+                        }
+                        Ok(ProxyEvent::Request { .. }) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
     proxy::print_banner(handle.seed, handle.addr, &upstream, handle.metrics_addr);
     println!("  Watching {} for live rule reloads", watch_path.display());
 
@@ -115,6 +144,7 @@ async fn run_with_watcher(config: ValidatedConfig, watch_path: PathBuf) -> Resul
         .await
         .map_err(|err| ProxyError::Upstream(format!("proxy task panicked: {err}")))?;
     let _ = watcher_task.await;
+    let _ = watch_log_task.await;
     proxy_res
 }
 

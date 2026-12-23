@@ -1,5 +1,6 @@
 //! Live rule state, proxy event broadcasting, and config hot-reload watcher.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -123,20 +124,33 @@ impl LiveRuleState {
 
     /// Parses and validates `path` and atomically swaps the rule set on success.
     ///
+    /// Existing enabled/disabled toggle states are preserved by rule name for rules
+    /// that still exist in the reloaded config; newly added rules start enabled.
     /// On any I/O, TOML syntax, or validation error, the previous valid rule set
     /// remains active and untouched.
     pub fn reload_from_file(&self, path: &Path) -> Result<usize, ConfigError> {
         let cfg = Config::from_file(path)?;
         let count = cfg.rules.len();
-        let entries = cfg
-            .rules
-            .into_iter()
-            .map(|rule| LiveRuleEntry {
-                rule,
-                enabled: true,
-            })
-            .collect();
-        self.inner.store(Arc::new(LiveRules { entries }));
+        let new_rules = cfg.rules;
+        self.inner.rcu(|current| {
+            let prev_enabled: HashMap<&str, bool> = current
+                .entries
+                .iter()
+                .map(|entry| (entry.rule.name.as_str(), entry.enabled))
+                .collect();
+            let entries = new_rules
+                .iter()
+                .cloned()
+                .map(|rule| {
+                    let enabled = prev_enabled
+                        .get(rule.name.as_str())
+                        .copied()
+                        .unwrap_or(true);
+                    LiveRuleEntry { rule, enabled }
+                })
+                .collect();
+            Arc::new(LiveRules { entries })
+        });
         Ok(count)
     }
 }
@@ -472,5 +486,57 @@ action = { type = "truncate_body", keep_percent = 50 }
         assert_eq!(snaps[0].action_summary, "latency 10..20ms");
         assert_eq!(snaps[1].name, "rule_v2_b");
         assert_eq!(snaps[1].action_summary, "truncate 50%");
+    }
+
+    #[test]
+    fn reload_from_file_preserves_enabled_toggles_by_name() {
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("faultline.toml");
+
+        let v1 = r#"
+[proxy]
+listen = "127.0.0.1:8080"
+upstream = "http://127.0.0.1:3000"
+
+[[rules]]
+name = "rule_a"
+match_path = "/a"
+probability = 1.0
+action = { type = "http_error", status = 418 }
+"#;
+        fs::write(&cfg_path, v1).unwrap();
+
+        let state = LiveRuleState::from_rules(vec![]);
+        state.reload_from_file(&cfg_path).unwrap();
+        assert_eq!(state.toggle_rule(0), Some(false));
+        assert!(!state.snapshots()[0].enabled);
+
+        let v2 = r#"
+[proxy]
+listen = "127.0.0.1:8080"
+upstream = "http://127.0.0.1:3000"
+
+[[rules]]
+name = "rule_a"
+match_path = "/a"
+probability = 1.0
+action = { type = "http_error", status = 503 }
+
+[[rules]]
+name = "rule_b"
+match_path = "/b"
+probability = 1.0
+action = { type = "drop_connection" }
+"#;
+        fs::write(&cfg_path, v2).unwrap();
+        let count = state.reload_from_file(&cfg_path).unwrap();
+        assert_eq!(count, 2);
+
+        let snaps = state.snapshots();
+        assert_eq!(snaps[0].name, "rule_a");
+        assert_eq!(snaps[0].action_summary, "http 503");
+        assert!(!snaps[0].enabled);
+        assert_eq!(snaps[1].name, "rule_b");
+        assert!(snaps[1].enabled);
     }
 }

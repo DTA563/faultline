@@ -1,9 +1,33 @@
 [package]
-name = "faultline"
-version = "0.3.0"
+name = "faultline-proxy"
+version = "0.4.0"
 edition = "2021"
 description = "A deterministic fault-injection reverse proxy in Rust for testing API failures locally and in CI."
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/DTA563/faultline"
+homepage = "https://github.com/DTA563/faultline"
+documentation = "https://github.com/DTA563/faultline#readme"
+readme = "README.md"
+keywords = ["proxy", "chaos-engineering", "fault-injection", "testing", "cli"]
+categories = ["development-tools::testing", "network-programming", "command-line-utilities"]
+exclude = [".github/", "Dockerfile", ".dockerignore", "docs/SPEC.md"]
+
+[lib]
+name = "faultline"
+path = "src/lib.rs"
+
+[[bin]]
+name = "faultline"
+path = "src/main.rs"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/faultline-v{ version }-{ target }.{ archive-format }"
+bin-dir = "faultline-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+bin-dir = "{ bin }{ binary-ext }"
 
 [dependencies]
 arc-swap = "1"
@@ -14,9 +38,9 @@ globset = "0.4"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "server", "http1"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "webpki-roots", "tls12"] }
-hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio"] }
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "webpki-roots", "tls12"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "server", "server-auto", "http1", "http2", "tokio"] }
 notify = "6"
 owo-colors = { version = "4", features = ["supports-colors"] }
 rand = "0.8"
@@ -24,6 +48,7 @@ rand_chacha = "0.3"
 ratatui = "0.29"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "local-offset", "macros"] }
 tokio = { version = "1", features = ["full"] }

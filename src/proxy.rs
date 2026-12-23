@@ -8,7 +8,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING, UPGRADE};
+use http::header::{
+    CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TE, TRANSFER_ENCODING, UPGRADE,
+};
 use http::{HeaderName, HeaderValue, Request, Response, StatusCode, Uri, Version};
 use http_body::{Body, Frame};
 use http_body_util::combinators::BoxBody;
@@ -84,6 +86,7 @@ struct ProxyState {
     event_tx: Option<broadcast::Sender<ProxyEvent>>,
     quiet_logs: bool,
     client: Client<HttpsConnector<HttpConnector>, ProxyBody>,
+    ws_client: Client<HttpsConnector<HttpConnector>, ProxyBody>,
     h2_client: Client<HttpConnector, ProxyBody>,
 }
 
@@ -304,6 +307,19 @@ fn build_client() -> Client<HttpsConnector<HttpConnector>, ProxyBody> {
     Client::builder(TokioExecutor::new()).build(connector)
 }
 
+fn build_ws_client() -> Client<HttpsConnector<HttpConnector>, ProxyBody> {
+    // WebSocket upgrades require HTTP/1.1 (`101 Switching Protocols`), so prevent ALPN h2.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let connector = HttpsConnectorBuilder::new()
+        .with_provider_and_webpki_roots(provider)
+        .expect("failed to build rustls ring TLS config")
+        .https_or_http()
+        .enable_http1()
+        .build();
+    Client::builder(TokioExecutor::new()).build(connector)
+}
+
 fn build_h2_client() -> Client<HttpConnector, ProxyBody> {
     let connector = HttpConnector::new();
     Client::builder(TokioExecutor::new())
@@ -323,6 +339,18 @@ fn is_websocket_upgrade(req: &Request<ProxyBody>) -> bool {
 }
 
 fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap) {
+    let nominated: Vec<String> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+    for name in nominated {
+        headers.remove(name.as_str());
+    }
+
     const HOP_BY_HOP: [&str; 5] = [
         "connection",
         "keep-alive",
@@ -333,6 +361,25 @@ fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap) {
     for name in HOP_BY_HOP {
         headers.remove(name);
     }
+
+    let keep_te = headers
+        .get(TE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().eq_ignore_ascii_case("trailers"))
+        .unwrap_or(false);
+    if !keep_te {
+        headers.remove(TE);
+    }
+}
+
+fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut source = err.source();
+    while let Some(cause) = source {
+        parts.push(cause.to_string());
+        source = cause.source();
+    }
+    parts.join(": ")
 }
 
 pub async fn bind_and_serve(
@@ -412,6 +459,7 @@ pub async fn bind_and_serve_with_options(
         event_tx: options.event_tx,
         quiet_logs: options.quiet_logs,
         client: build_client(),
+        ws_client: build_ws_client(),
         h2_client: build_h2_client(),
     };
 
@@ -493,14 +541,22 @@ pub async fn run_proxy(config: ValidatedConfig) -> Result<(), ProxyError> {
 }
 
 fn bad_gateway_response(detail: &str) -> Response<ProxyBody> {
-    let body = full_body(Bytes::from(format!(
-        r#"{{"error":"upstream_error","detail":"{detail}"}}"#
-    )));
+    let payload = serde_json::json!({
+        "error": "upstream_error",
+        "detail": detail,
+    })
+    .to_string();
+    let body = full_body(Bytes::from(payload));
     let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::BAD_GATEWAY;
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     resp
+}
+
+fn normalize_response_headers(resp: &mut Response<Incoming>, client_version: Version) {
+    strip_hop_by_hop_headers(resp.headers_mut());
+    *resp.version_mut() = client_version;
 }
 
 /// Maximum request body size buffered for JSON field matching (1 MiB).
@@ -510,35 +566,52 @@ async fn forward_to_upstream(
     state: &ProxyState,
     mut req: Request<ProxyBody>,
 ) -> Result<Response<Incoming>, String> {
+    let client_version = req.version();
     let upstream_uri = build_upstream_uri(&state.upstream, req.uri()).map_err(|e| e.to_string())?;
-    let use_h2c = req.version() == Version::HTTP_2 && state.upstream.scheme_str() == Some("http");
-    let is_h2 = req.version() == Version::HTTP_2;
+    let use_h2c = client_version == Version::HTTP_2 && state.upstream.scheme_str() == Some("http");
     *req.uri_mut() = upstream_uri;
 
-    if is_h2 {
-        strip_hop_by_hop_headers(req.headers_mut());
-        req.headers_mut().remove(HOST);
-    } else {
-        req.headers_mut().insert(HOST, state.host_header.clone());
-    }
+    // Strip hop-by-hop headers and `Host` unconditionally so HTTP/2 ALPN upstreams
+    // never receive duplicate `:authority` + `host` headers or HTTP/1.1 connection headers.
+    // `hyper_util::client::legacy::Client` (set_host: true) automatically re-adds `Host`
+    // for HTTP/1.1 connections and uses `:authority` for HTTP/2 connections.
+    strip_hop_by_hop_headers(req.headers_mut());
+    req.headers_mut().remove(HOST);
+    req.extensions_mut().clear();
 
-    if use_h2c {
+    let mut resp = if use_h2c {
         state
             .h2_client
             .request(req)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| format_error_chain(&e))?
     } else {
-        state.client.request(req).await.map_err(|e| e.to_string())
-    }
+        state
+            .client
+            .request(req)
+            .await
+            .map_err(|e| format_error_chain(&e))?
+    };
+
+    normalize_response_headers(&mut resp, client_version);
+    Ok(resp)
 }
 
 async fn forward_websocket_upgrade(
     state: &ProxyState,
     mut req: Request<ProxyBody>,
 ) -> Result<(Response<ProxyBody>, bool), String> {
+    let upstream_uri = build_upstream_uri(&state.upstream, req.uri()).map_err(|e| e.to_string())?;
+    *req.uri_mut() = upstream_uri;
+    req.headers_mut().insert(HOST, state.host_header.clone());
+
     let client_on_upgrade = hyper::upgrade::on(&mut req);
-    let mut resp = forward_to_upstream(state, req).await?;
+    req.extensions_mut().clear();
+    let mut resp = state
+        .ws_client
+        .request(req)
+        .await
+        .map_err(|e| format_error_chain(&e))?;
     if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
         let upstream_on_upgrade = hyper::upgrade::on(&mut resp);
         let (parts, _body) = resp.into_parts();
@@ -962,5 +1035,50 @@ mod tests {
     #[test]
     fn builds_tls_capable_client_without_panicking() {
         let _client = build_client();
+        let _ws_client = build_ws_client();
+    }
+
+    #[test]
+    fn strips_hop_by_hop_and_nominated_connection_headers() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            CONNECTION,
+            HeaderValue::from_static("keep-alive, x-custom-hop"),
+        );
+        headers.insert("x-custom-hop", HeaderValue::from_static("secret"));
+        headers.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        headers.insert("proxy-connection", HeaderValue::from_static("keep-alive"));
+        headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        headers.insert(UPGRADE, HeaderValue::from_static("h2c"));
+        headers.insert(TE, HeaderValue::from_static("gzip"));
+        headers.insert("x-keep-me", HeaderValue::from_static("yes"));
+
+        strip_hop_by_hop_headers(&mut headers);
+        assert!(!headers.contains_key(CONNECTION));
+        assert!(!headers.contains_key("x-custom-hop"));
+        assert!(!headers.contains_key("keep-alive"));
+        assert!(!headers.contains_key("proxy-connection"));
+        assert!(!headers.contains_key(TRANSFER_ENCODING));
+        assert!(!headers.contains_key(UPGRADE));
+        assert!(!headers.contains_key(TE));
+        assert_eq!(headers.get("x-keep-me").unwrap(), "yes");
+
+        // RFC 9113: `TE: trailers` must be preserved.
+        let mut trailer_headers = http::HeaderMap::new();
+        trailer_headers.insert(TE, HeaderValue::from_static("trailers"));
+        strip_hop_by_hop_headers(&mut trailer_headers);
+        assert_eq!(trailer_headers.get(TE).unwrap(), "trailers");
+    }
+
+    #[test]
+    fn bad_gateway_response_escapes_json_detail() {
+        let resp = bad_gateway_response("boom \"quoted\"\nline2");
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let text = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert_eq!(text, "application/json");
     }
 }

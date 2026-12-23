@@ -913,3 +913,67 @@ async fn control_api_toggles_crud_stats_and_reseed() {
     let _ = shutdown.send(());
     let _ = up_tx.send(());
 }
+
+#[tokio::test]
+async fn http1_client_forwarding_strips_hop_by_hop_headers_and_rewrites_host() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = listener.local_addr().unwrap();
+    let (up_tx, mut up_rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut up_rx => break,
+                res = listener.accept() => {
+                    let Ok((stream, _)) = res else { continue };
+                    let io = TokioIo::new(stream);
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |req: Request<Incoming>| async move {
+                            let h = req.headers();
+                            let body = serde_json::json!({
+                                "host": h.get("host").and_then(|v| v.to_str().ok()),
+                                "has_connection": h.contains_key("connection"),
+                                "has_custom_hop": h.contains_key("x-custom-hop"),
+                                "has_keep_alive": h.contains_key("keep-alive"),
+                                "has_te": h.contains_key("te"),
+                                "keep_me": h.get("x-keep-me").and_then(|v| v.to_str().ok()),
+                            });
+                            let mut resp = Response::new(Full::new(Bytes::from(body.to_string())));
+                            resp.headers_mut()
+                                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                            Ok::<_, hyper::Error>(resp)
+                        });
+                        let _ = auto::Builder::new(TokioExecutor::new())
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    let (handle, shutdown) = spawn_proxy(up_addr, Some(1), false, vec![]).await;
+    let resp: serde_json::Value = http_client()
+        .get(format!("http://{}/check", handle.addr))
+        .header("connection", "keep-alive, x-custom-hop")
+        .header("x-custom-hop", "drop-me")
+        .header("keep-alive", "timeout=5")
+        .header("te", "gzip")
+        .header("x-keep-me", "present")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(resp["host"], up_addr.to_string());
+    assert_eq!(resp["has_connection"], false);
+    assert_eq!(resp["has_custom_hop"], false);
+    assert_eq!(resp["has_keep_alive"], false);
+    assert_eq!(resp["has_te"], false);
+    assert_eq!(resp["keep_me"], "present");
+
+    let _ = shutdown.send(());
+    let _ = up_tx.send(());
+}

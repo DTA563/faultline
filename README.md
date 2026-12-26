@@ -1,10 +1,29 @@
 # Faultline
 
+[![CI](https://github.com/DTA563/faultline/actions/workflows/ci.yml/badge.svg)](https://github.com/DTA563/faultline/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/DTA563/faultline)](https://github.com/DTA563/faultline/releases)
+[![crates.io](https://img.shields.io/crates/v/faultline-proxy)](https://crates.io/crates/faultline-proxy)
+[![GHCR](https://img.shields.io/badge/ghcr.io-dta563%2Ffaultline-blue)](https://github.com/DTA563/faultline/pkgs/container/faultline)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green)](LICENSE)
+
 A deterministic fault-injection reverse proxy in Rust for testing API failures locally and in CI.
 
-![Faultline v0.4.0 Interactive TUI Demo](assets/demo.svg)
+![Faultline v0.4.1 Interactive TUI Demo](assets/demo.svg)
 
 New to Faultline? Read the [Plain-English Walkthrough](walkthrough.md) for a step-by-step guide with no code required.
+
+## Why Faultline?
+
+| Capability | Faultline | Toxiproxy | WireMock | Charles / mitmproxy |
+| --- | --- | --- | --- | --- |
+| Single standalone binary (no daemon) | Yes | Server + CLI | JVM | Python / GUI |
+| Seed-reproducible CI failures (`--seed`) | Yes | No | No | No |
+| HTTP/2 (`h2c`/gRPC trailers) + WebSocket | Yes | TCP only | HTTP only | Partial |
+| Header / query / JSON body matching | Yes | No | Yes | Manual |
+| Realistic `normal` / `log_normal` / `p99_spike` delays | Yes | Flat jitter | Limited | Limited |
+| Built-in interactive TUI + `--watch` hot-reload | Yes | No | No | GUI |
+| `--json` NDJSON mode for CI & AI agents | Yes | No | No | No |
+| Live Control HTTP API + Prometheus `/metrics` | Yes | Control API | Admin API | No |
 
 ## Features (v0.4)
 
@@ -20,6 +39,7 @@ New to Faultline? Read the [Plain-English Walkthrough](walkthrough.md) for a ste
   - `corrupt_bytes` (alias `corrupt_json`): Deterministically corrupt payloads with `broken_json`, `invalid_utf8`, or `flip_bytes`.
   - `drop_connection`: Abort the client TCP connection before sending any response bytes.
 - **Live Control HTTP API:** Optional `--control-listen` / `control_listen` JSON API to inspect rules/stats, toggle/add/replace/delete rules dynamically from tests, and reseed the PRNG live.
+- **Machine-readable `--json` mode:** Emit NDJSON events (`ready`, `request`, `config_reloaded`, `config_reload_failed`, `rules_changed`, `error`) so CI scripts and AI coding agents can bind port `0` and parse exact assigned ports reliably.
 - **Prometheus metrics:** Optional `/metrics` HTTP endpoint exposing request outcomes, per-rule fault counts, and injected latency totals.
 - **Live config hot-reload:** Watch `faultline.toml` with `--watch` (atomic editor saves and ~100ms debouncing). Invalid TOML or validation errors leave the previous valid rules active while preserving toggle state by rule name.
 - **Interactive TUI:** Run with `--tui` in config or ad-hoc mode to inspect color-coded live requests and toggle rules on the fly.
@@ -174,6 +194,35 @@ action = { type = "drop_connection" }
 ### Rule Precedence
 
 When multiple rules match a request, Faultline evaluates them **in config order** and executes the **first rule whose RNG roll triggers** (first-triggered wins). Body buffering for `match_json` only activates when an enabled rule whose method, path, header, and query matchers all pass requires JSON inspection; all other requests stream untouched.
+
+## AI Agent Integration
+
+Faultline is built for AI coding agents (Antigravity, Claude Code, Codex, Cursor, Gemini CLI) as well as humans:
+
+- **Install the Agent Skill:** `npx skills add DTA563/faultline` (source in [skills/faultline/SKILL.md](skills/faultline/SKILL.md)).
+- **Compact reference:** Point any assistant at [llms.txt](llms.txt) for exact CLI flags, TOML schema, and Control HTTP API endpoints.
+- **Zero-scrape startup (`--json`):** Run with `--listen 127.0.0.1:0 --control-listen 127.0.0.1:0 --seed 42 --json` and read the first stdout line (`{"event":"ready",...}`) for the exact assigned ports and seed.
+
+## Framework Recipes
+
+Copy-pasteable guides in `docs/recipes/`:
+
+- [Next.js & External HTTPS APIs (Sanity, Stripe, REST)](docs/recipes/nextjs-and-external-apis.md)
+- [Playwright E2E Tests with the Control HTTP API](docs/recipes/playwright-e2e.md)
+- [pytest Fixture (Python)](docs/recipes/pytest-and-python.md)
+- [GitHub Actions Deterministic CI Sidecar](docs/recipes/github-actions-ci.md)
+
+## Security & Supply-Chain Verification
+
+Faultline collects **zero telemetry**, sends **zero analytics**, and opens outbound connections **only to the `--upstream` you configure**. Release builds are verified with `cargo-deny`, CycloneDX SBOMs, SHA-256 checksums, and GitHub build provenance attestations:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+gh attestation verify faultline-v0.4.1-x86_64-unknown-linux-gnu.tar.gz --repo DTA563/faultline
+gh attestation verify oci://ghcr.io/dta563/faultline:v0.4.1 --repo DTA563/faultline
+```
+
+See [SECURITY.md](SECURITY.md) for full details and vulnerability reporting, [CHANGELOG.md](CHANGELOG.md) for release notes, and [CONTRIBUTING.md](CONTRIBUTING.md) to contribute.
 
 ## Live Control HTTP API
 

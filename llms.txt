@@ -1,0 +1,74 @@
+# Faultline
+
+> A deterministic fault-injection reverse proxy in Rust for testing API failures locally and in CI.
+
+Package: `faultline-proxy` (crates.io) | Binary: `faultline` | License: `MIT OR Apache-2.0`
+Repository: https://github.com/DTA563/faultline
+Image: `ghcr.io/dta563/faultline:latest` (non-root distroless)
+Homebrew: `brew tap DTA563/tap && brew install faultline`
+Cargo: `cargo install faultline-proxy` (or `cargo binstall faultline-proxy`)
+
+## Protocols & Guarantees
+
+- HTTP/1.1, HTTPS/TLS (`rustls` + `webpki-roots`), cleartext HTTP/2 (`h2c`/gRPC with trailers preserved), WebSocket (`101 Switching Protocols` bidirectional tunnel).
+- Zero telemetry, zero analytics, zero outbound network calls except to the configured `--upstream`.
+- Byte-for-byte passthrough when no rule matches or `probability = 0.0`.
+- Reproducible `ChaCha8Rng` PRNG seeded from `u64` (`--seed`).
+- First-triggered-wins rule precedence in config order.
+- Body buffering for `match_json` activates only when an enabled rule whose metadata matches requires body inspection (capped at 1 MiB).
+
+## CLI Commands & Flags
+
+- Ad-hoc mode: `faultline --listen <addr> --upstream <url> [--latency <min..max|fixed>] [--error-rate <0..1>] [--error-status <u16=503>] [--seed <u64>] [--metrics-listen <addr>] [--control-listen <addr>] [--tui] [--json]`
+- Config mode: `faultline up --config <file> [--watch] [--tui] [--json] [--seed <u64>] [--listen <addr>] [--upstream <url>] [--metrics-listen <addr>] [--control-listen <addr>]`
+- Validate config: `faultline check <file> [--json]`
+
+With `--json`, `check` prints a single JSON object (`valid`, `path`, `listen`, `upstream`, `rule_count`, `seed`, `metrics_listen`, `control_listen`). Proxy mode emits flushed NDJSON lines starting with `{"event":"ready",...}` (then `request`, `config_reloaded`, `config_reload_failed`, `rules_changed`). Errors go to stderr as `{"event":"error","error":"..."}`.
+
+## TOML Schema (`faultline.toml`)
+
+`[proxy]`: `listen` (required SocketAddr), `upstream` (required http/https URL), `seed` (optional u64), `metrics_listen` (optional SocketAddr), `control_listen` (optional SocketAddr).
+
+`[[rules]]`:
+- `name` (required non-empty string)
+- `match_method` (optional HTTP method string)
+- `match_path` (optional glob string, default `*`, excludes query string)
+- `match_headers` (optional map of case-insensitive header name to glob)
+- `match_query` (optional map of query param name to glob, percent-decoded)
+- `match_json` (optional map of dot-path including array indices to glob)
+- `probability` (required f64 in `0.0..=1.0`)
+- `action` (tagged by `type`):
+  - `latency`: `distribution` = `uniform` (`min_ms`, `max_ms`) | `normal` (`mean_ms`, `std_dev_ms`, optional `min_ms`/`max_ms`) | `log_normal` (`median_ms`, `sigma`, optional `min_ms`/`max_ms`) | `p99_spike` (`base_ms`, `spike_ms`, optional `spike_rate=0.01`, optional `jitter_ms=0`)
+  - `http_error`: `status` (u16), optional `body` (string), optional `headers` (map)
+  - `truncate_body`: `keep_percent` (0..=100)
+  - `bandwidth_throttle`: `bytes_per_sec` (> 0)
+  - `corrupt_bytes` (alias `corrupt_json`): `mode` = `broken_json` | `invalid_utf8` | `flip_bytes`, optional `count=4`
+  - `drop_connection`
+
+## Live Control HTTP API (`--control-listen`)
+
+- `GET /health` -> `{status, version, seed, rule_count}`
+- `GET /stats` -> `{seed, rule_count, metrics}`
+- `GET /rules` -> indexed array of rule snapshots
+- `POST /rules/enable-all` | `POST /rules/disable-all`
+- `POST /rules/{name-or-index}/enable` | `/disable` | `/toggle`
+- `POST /rules` (JSON `RuleConfig`) -> `201 Created`
+- `PUT /rules` (JSON `Vec<RuleConfig>`) -> atomic replace (`400` preserves old rules)
+- `DELETE /rules/{name-or-index}`
+- `POST /seed` (`{"seed": 42}`) -> reseeds PRNG live
+
+## Prometheus Metrics (`--metrics-listen`)
+
+`GET /metrics`:
+- `faultline_requests_total{outcome="pass|jitter|fault|trunc|drop|throttle|corrupt"}`
+- `faultline_faults_injected_total{rule="...",action="..."}`
+- `faultline_injected_latency_ms_sum`
+- `faultline_injected_latency_ms_count`
+
+## Key Docs
+
+- [README.md](https://github.com/DTA563/faultline/blob/main/README.md)
+- [Plain-English Walkthrough](https://github.com/DTA563/faultline/blob/main/walkthrough.md)
+- [Agent Skill](https://github.com/DTA563/faultline/blob/main/skills/faultline/SKILL.md)
+- [Security & Supply Chain](https://github.com/DTA563/faultline/blob/main/SECURITY.md)
+- [Recipes](https://github.com/DTA563/faultline/tree/main/docs/recipes)

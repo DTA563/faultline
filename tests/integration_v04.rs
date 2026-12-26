@@ -977,3 +977,66 @@ async fn http1_client_forwarding_strips_hop_by_hop_headers_and_rewrites_host() {
     let _ = shutdown.send(());
     let _ = up_tx.send(());
 }
+
+#[test]
+fn cli_json_check_and_startup_ready_event() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_faultline");
+
+    let ok_out = Command::new(bin)
+        .args(["check", "examples/faultline.toml", "--json"])
+        .output()
+        .unwrap();
+    assert!(ok_out.status.success());
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_json["valid"], true);
+    assert_eq!(ok_json["rule_count"], 4);
+    assert_eq!(ok_json["seed"], 42);
+
+    let err_out = Command::new(bin)
+        .args(["check", "does-not-exist.toml", "--json"])
+        .output()
+        .unwrap();
+    assert!(!err_out.status.success());
+    let err_json: serde_json::Value = serde_json::from_slice(&err_out.stderr).unwrap();
+    assert_eq!(err_json["event"], "error");
+    assert!(err_json["error"]
+        .as_str()
+        .unwrap()
+        .contains("does-not-exist.toml"));
+
+    let mut child = Command::new(bin)
+        .args([
+            "--listen",
+            "127.0.0.1:0",
+            "--upstream",
+            "http://127.0.0.1:3000",
+            "--control-listen",
+            "127.0.0.1:0",
+            "--seed",
+            "42",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let mut first_line = String::new();
+    BufReader::new(stdout).read_line(&mut first_line).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let ready: serde_json::Value = serde_json::from_str(&first_line).unwrap();
+    assert_eq!(ready["event"], "ready");
+    assert_eq!(ready["seed"], 42);
+    let listen_addr: SocketAddr = ready["listen"].as_str().unwrap().parse().unwrap();
+    assert_ne!(listen_addr.port(), 0);
+    assert!(ready["control_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("http://127.0.0.1:"));
+}

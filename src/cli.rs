@@ -103,6 +103,10 @@ pub struct Cli {
     /// Launch interactive terminal UI (ad-hoc mode)
     #[arg(long, default_value_t = false)]
     pub tui: bool,
+
+    /// Emit machine-readable JSON / NDJSON output (for CI and AI agents)
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -140,11 +144,19 @@ pub enum Command {
         /// Launch interactive terminal UI
         #[arg(long, default_value_t = false)]
         tui: bool,
+
+        /// Emit machine-readable NDJSON events on stdout (for CI and AI agents)
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Validate a faultline.toml configuration file without starting the proxy
     Check {
         /// Path to configuration file
         path: PathBuf,
+
+        /// Emit machine-readable JSON output
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -159,7 +171,7 @@ pub enum CliAction {
 
 pub fn resolve_cli(cli: Cli) -> Result<CliAction, ConfigError> {
     match cli.command {
-        Some(Command::Check { path }) => {
+        Some(Command::Check { path, json: _ }) => {
             let config = Config::from_file(&path)?;
             Ok(CliAction::Check { path, config })
         }
@@ -172,6 +184,7 @@ pub fn resolve_cli(cli: Cli) -> Result<CliAction, ConfigError> {
             control_listen,
             watch: _,
             tui: _,
+            json: _,
         }) => {
             let mut cfg = Config::load_raw(&path)?;
             if let Some(s) = seed {
@@ -401,5 +414,37 @@ mod tests {
         .unwrap();
         assert!(adhoc.tui);
         assert!(matches!(resolve_cli(adhoc), Ok(CliAction::Run(_))));
+    }
+
+    #[test]
+    fn parses_json_flag_in_adhoc_up_and_check_modes() {
+        let adhoc = Cli::try_parse_from([
+            "faultline",
+            "--listen",
+            "127.0.0.1:0",
+            "--upstream",
+            "http://127.0.0.1:3000",
+            "--json",
+        ])
+        .unwrap();
+        assert!(adhoc.json);
+
+        let up = Cli::try_parse_from([
+            "faultline",
+            "up",
+            "--config",
+            "examples/faultline.toml",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(up.command, Some(Command::Up { json: true, .. })));
+
+        let check =
+            Cli::try_parse_from(["faultline", "check", "examples/faultline.toml", "--json"])
+                .unwrap();
+        assert!(matches!(
+            check.command,
+            Some(Command::Check { json: true, .. })
+        ));
     }
 }

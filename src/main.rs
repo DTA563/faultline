@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -18,18 +19,22 @@ use faultline::tui::{
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let (watch_path, tui_enabled) = match &cli.command {
+    let (watch_path, tui_enabled, json_enabled) = match &cli.command {
         Some(Command::Up {
-            config, watch, tui, ..
+            config,
+            watch,
+            tui,
+            json,
+            ..
         }) => {
             let wp = if *watch { Some(config.clone()) } else { None };
-            (wp, *tui)
+            (wp, *tui, *json)
         }
-        None => (None, cli.tui),
-        _ => (None, false),
+        Some(Command::Check { json, .. }) => (None, false, *json),
+        None => (None, cli.tui, cli.json),
     };
 
-    if !tui_enabled {
+    if !tui_enabled && !json_enabled {
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
         tracing_subscriber::fmt().with_env_filter(filter).init();
     }
@@ -37,30 +42,54 @@ async fn main() -> ExitCode {
     let action = match resolve_cli(cli) {
         Ok(action) => action,
         Err(err) => {
-            eprintln!("error: {err}");
+            if json_enabled {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({ "event": "error", "error": err.to_string() })
+                );
+            } else {
+                eprintln!("error: {err}");
+            }
             return ExitCode::FAILURE;
         }
     };
 
     match action {
         CliAction::Check { path, config } => {
-            let seed_display = config
-                .seed
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "random".to_string());
-            println!(
-                "✓ {} is valid ({} -> {}, {} rules, seed: {})",
-                path.display(),
-                config.listen,
-                config.upstream,
-                config.rules.len(),
-                seed_display
-            );
+            if json_enabled {
+                let payload = serde_json::json!({
+                    "valid": true,
+                    "path": path.display().to_string(),
+                    "listen": config.listen.to_string(),
+                    "upstream": config.upstream.to_string(),
+                    "rule_count": config.rules.len(),
+                    "seed": config.seed,
+                    "metrics_listen": config.metrics_listen.map(|a| a.to_string()),
+                    "control_listen": config.control_listen.map(|a| a.to_string()),
+                });
+                println!("{payload}");
+                let _ = io::stdout().flush();
+            } else {
+                let seed_display = config
+                    .seed
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "random".to_string());
+                println!(
+                    "✓ {} is valid ({} -> {}, {} rules, seed: {})",
+                    path.display(),
+                    config.listen,
+                    config.upstream,
+                    config.rules.len(),
+                    seed_display
+                );
+            }
             ExitCode::SUCCESS
         }
         CliAction::Run(config) => {
             let result = if tui_enabled {
                 run_with_tui(config, watch_path).await
+            } else if json_enabled {
+                run_json_mode(config, watch_path).await
             } else {
                 match watch_path {
                     None => proxy::run_proxy(config).await,
@@ -70,12 +99,143 @@ async fn main() -> ExitCode {
             match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
-                    eprintln!("error: {err}");
+                    if json_enabled {
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({ "event": "error", "error": err.to_string() })
+                        );
+                    } else {
+                        eprintln!("error: {err}");
+                    }
                     ExitCode::FAILURE
                 }
             }
         }
     }
+}
+
+fn emit_json_line(value: &serde_json::Value) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{value}");
+    let _ = out.flush();
+}
+
+async fn run_json_mode(
+    config: ValidatedConfig,
+    watch_path: Option<PathBuf>,
+) -> Result<(), ProxyError> {
+    let upstream = config.upstream.clone();
+    let shutdown = Arc::new(Notify::new());
+    let (event_tx, mut event_rx) = broadcast::channel::<ProxyEvent>(1024);
+
+    let proxy_shutdown = shutdown.clone();
+    let options = ProxyOptions {
+        event_tx: Some(event_tx.clone()),
+        quiet_logs: true,
+    };
+    let handle = proxy::bind_and_serve_with_options(config, options, async move {
+        proxy_shutdown.notified().await;
+    })
+    .await?;
+
+    let watching = watch_path.is_some();
+    let watcher_task = if let Some(path) = watch_path {
+        let watcher_shutdown = shutdown.clone();
+        match reload::start_config_watcher(
+            path,
+            handle.live_state.clone(),
+            Some(event_tx.clone()),
+            async move {
+                watcher_shutdown.notified().await;
+            },
+        ) {
+            Ok(task) => Some(task),
+            Err(err) => {
+                shutdown.notify_waiters();
+                let _ = handle.task.await;
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    emit_json_line(&serde_json::json!({
+        "event": "ready",
+        "version": env!("CARGO_PKG_VERSION"),
+        "seed": handle.seed,
+        "listen": handle.addr.to_string(),
+        "upstream": upstream.to_string(),
+        "metrics_url": handle.metrics_addr.map(|a| format!("http://{a}/metrics")),
+        "control_url": handle.control_addr.map(|a| format!("http://{a}")),
+        "watching": watching,
+        "rule_count": handle.live_state.rule_count(),
+    }));
+
+    let log_shutdown = shutdown.clone();
+    let log_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = log_shutdown.notified() => break,
+                event = event_rx.recv() => {
+                    match event {
+                        Ok(ProxyEvent::Request {
+                            timestamp,
+                            method,
+                            path,
+                            tag,
+                            status,
+                            detail,
+                        }) => {
+                            emit_json_line(&serde_json::json!({
+                                "event": "request",
+                                "timestamp": timestamp,
+                                "method": method,
+                                "path": path,
+                                "tag": tag,
+                                "status": status,
+                                "detail": detail,
+                            }));
+                        }
+                        Ok(ProxyEvent::ConfigReloaded { rule_count }) => {
+                            emit_json_line(&serde_json::json!({
+                                "event": "config_reloaded",
+                                "rule_count": rule_count,
+                            }));
+                        }
+                        Ok(ProxyEvent::ConfigReloadFailed { error }) => {
+                            emit_json_line(&serde_json::json!({
+                                "event": "config_reload_failed",
+                                "error": error,
+                            }));
+                        }
+                        Ok(ProxyEvent::RulesChanged { summary }) => {
+                            emit_json_line(&serde_json::json!({
+                                "event": "rules_changed",
+                                "summary": summary,
+                            }));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    drop(event_tx);
+    let _ = tokio::signal::ctrl_c().await;
+    shutdown.notify_waiters();
+
+    let proxy_res = handle
+        .task
+        .await
+        .map_err(|err| ProxyError::Upstream(format!("proxy task panicked: {err}")))?;
+    if let Some(task) = watcher_task {
+        let _ = task.await;
+    }
+    let _ = log_task.await;
+    proxy_res
 }
 
 async fn run_with_watcher(config: ValidatedConfig, watch_path: PathBuf) -> Result<(), ProxyError> {

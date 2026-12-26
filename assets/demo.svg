@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 510" width="920" height="510" role="img" aria-label="Animated Faultline v0.4.0 interactive terminal UI demo showing live rules toggling, hot-reload, and color-coded request logs">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 510" width="920" height="510" role="img" aria-label="Animated Faultline v0.4.1 interactive terminal UI demo showing live rules toggling, hot-reload, and color-coded request logs">
   <defs>
     <style>
       .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
@@ -94,7 +94,7 @@
   <text x="34" y="52" class="mono hdr white bold"> Faultline </text>
 
   <text x="28" y="73" class="mono hdr">
-    <tspan class="cyan bold">Faultline v0.4.0</tspan>
+    <tspan class="cyan bold">Faultline v0.4.1</tspan>
     <tspan class="dim">  seed:</tspan><tspan class="yellow bold">42</tspan>
     <tspan class="white">  127.0.0.1:8080 -&gt; http://127.0.0.1:3000  </tspan>
   </text>

@@ -1,6 +1,6 @@
 [package]
 name = "faultline-proxy"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "A deterministic fault-injection reverse proxy in Rust for testing API failures locally and in CI."
 license = "MIT OR Apache-2.0"

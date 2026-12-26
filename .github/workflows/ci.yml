@@ -72,3 +72,13 @@ jobs:
           docker run --rm \
             -v "${{ github.workspace }}/examples/faultline.toml:/etc/faultline/faultline.toml:ro" \
             faultline:ci check /etc/faultline/faultline.toml
+
+  deny:
+    name: Supply-Chain Audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2

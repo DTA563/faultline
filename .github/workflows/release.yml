@@ -8,6 +8,8 @@ on:
 permissions:
   contents: write
   packages: write
+  id-token: write
+  attestations: write
 
 jobs:
   build:
@@ -84,17 +86,32 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
       - name: Download release archives
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: dist/faultline-sbom.cdx.json
+
       - name: Generate SHA256 checksums
         run: |
           cd dist
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Attest binary build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/faultline-*"
 
       - name: Upload checksums artifact
         uses: actions/upload-artifact@v4
@@ -139,6 +156,7 @@ jobs:
             type=raw,value=latest
 
       - name: Build and push image
+        id: push
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -147,6 +165,13 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Attest container image provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/dta563/faultline
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
 
   crates:
     name: Publish to crates.io
